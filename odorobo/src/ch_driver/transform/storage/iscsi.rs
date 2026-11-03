@@ -3,7 +3,10 @@
 //! block device path for the specified target and LUN, e.g. /dev/disk/by-path/ip-*
 use super::{Ownership, StorageDriver, command, wait_for_device};
 use async_trait::async_trait;
-use stable_eyre::{Result, eyre::eyre};
+use stable_eyre::{
+    Result,
+    eyre::{ensure, eyre},
+};
 use std::{
     net::IpAddr,
     path::{Path, PathBuf},
@@ -330,29 +333,84 @@ async fn portal_matches(
     Ok(false)
 }
 
+impl ISCSITarget {
+    /// validate the original URI before URL parsing can normalize dot segments or
+    /// strip URL whitespace/control characters, same idea as the RBD raw check
+    pub(super) fn parse_uri(value: &str) -> Result<Self> {
+        let resource = value
+            .strip_prefix("iscsi://")
+            .ok_or_else(|| eyre!("iSCSI storage URI must use the iscsi:// scheme"))?;
+        let parsed =
+            Url::parse(value).map_err(|error| eyre!("Invalid iSCSI storage URI: {error}"))?;
+        let target = Self::try_from(&parsed)?;
+        // the raw path has to be exactly what the parser kept. otherwise something
+        // like `/iqn/../other/0` would quietly log into a different target
+        let raw_path = resource.find('/').map_or("", |start| &resource[start..]);
+        ensure!(
+            raw_path == parsed.path(),
+            "iSCSI URI path must not change during URL normalization"
+        );
+        Ok(target)
+    }
+}
+
 impl TryFrom<&Url> for ISCSITarget {
     type Error = stable_eyre::Report;
 
-    fn try_from(uri: &Url) -> Result<Self> {
-        let host = uri
+    /// accepts exactly `iscsi://<portal>[:<port>]/<iqn>/<lun>`. a bad LUN is an
+    /// error, never LUN 0, since guessing boots the VM off the wrong disk
+    fn try_from(uri: &Url) -> Result<Self, Self::Error> {
+        ensure!(
+            uri.scheme() == "iscsi",
+            "iSCSI storage URI must use the iscsi:// scheme"
+        );
+        ensure!(
+            uri.query().is_none() && uri.fragment().is_none(),
+            "iSCSI storage URI must not include a query or fragment"
+        );
+        let host_ip = uri
             .host_str()
+            .filter(|host| !host.is_empty())
             .ok_or_else(|| eyre!("iSCSI URI must have a portal host"))?;
-        let host = format_portal(host, uri.port().unwrap_or(3260));
-        let mut path_segments = uri.path_segments().into_iter().flatten();
-        let iqn = path_segments.next().unwrap_or_default().to_owned();
-        if iqn.is_empty() {
-            return Err(eyre!("iSCSI URI must have a target IQN"));
-        }
-        let lun = match path_segments.next() {
-            None | Some("") => 0,
-            Some(lun) => lun
-                .strip_prefix("lun")
-                .unwrap_or(lun)
-                .parse()
-                .map_err(|_| eyre!("Invalid iSCSI LUN '{lun}' in {uri}"))?,
+        // non-special URL hosts stay percent-encoded, and iscsiadm would get
+        // the encoded name as-is
+        ensure!(
+            !host_ip.contains('%'),
+            "iSCSI portal host must not be percent-encoded"
+        );
+        let host = format_portal(host_ip, uri.port().unwrap_or(3260));
+        let segments: Vec<_> = uri.path_segments().into_iter().flatten().collect();
+        let [iqn, lun] = segments.as_slice() else {
+            return Err(eyre!(
+                "iSCSI URI must be iscsi://<portal>/<iqn>/<lun>, got {} path segment(s)",
+                segments.len()
+            ));
         };
-        Ok(Self { host, iqn, lun })
+        ensure!(!iqn.is_empty(), "iSCSI URI must have a target IQN");
+        // path segments aren't decoded, so an encoded IQN would log into the
+        // wrong target name
+        ensure!(
+            !iqn.contains('%'),
+            "iSCSI target IQN must not be percent-encoded"
+        );
+        Ok(Self {
+            host,
+            iqn: (*iqn).to_owned(),
+            lun: parse_lun(lun)?,
+        })
     }
+}
+
+/// plain decimal digits that fit in a u32. the old `lun<n>` form still works
+fn parse_lun(segment: &str) -> Result<u32> {
+    let digits = segment.strip_prefix("lun").unwrap_or(segment);
+    ensure!(
+        !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()),
+        "iSCSI LUN must be plain decimal digits, got {segment:?}"
+    );
+    digits
+        .parse()
+        .map_err(|error| eyre!("iSCSI LUN {segment:?} is out of range: {error}"))
 }
 
 pub struct ISCSIStorage;
@@ -374,8 +432,6 @@ impl ISCSIStorage {
         canonical
             .set_port(Some(port))
             .map_err(|()| eyre!("Invalid iSCSI port"))?;
-        canonical.set_query(None);
-        canonical.set_fragment(None);
         Ok(canonical)
     }
 }
@@ -440,10 +496,10 @@ mod tests {
     };
 
     #[test]
-    fn resource_identity_is_session_not_lun_or_disk_id() {
+    fn resource_identity_is_session_not_lun() {
         let backend = ISCSIStorage;
-        let first = Url::parse("iscsi://127.0.0.1/iqn.test/0?id=first").unwrap();
-        let second = Url::parse("iscsi://127.0.0.1:3260/iqn.test/lun1?id=second").unwrap();
+        let first = Url::parse("iscsi://127.0.0.1/iqn.test/0").unwrap();
+        let second = Url::parse("iscsi://127.0.0.1:3260/iqn.test/lun1").unwrap();
         assert_eq!(
             backend.resource_key(&first).unwrap(),
             backend.resource_key(&second).unwrap()
@@ -604,7 +660,7 @@ mod tests {
     async fn redirected_owner_and_alias_share_the_key_reserved_before_login() {
         let state = SyntheticStorage::new("192.0.2.17", "192.0.2.18");
         let transform = synthetic_transformer(&state);
-        let owner_uri = Url::parse("iscsi://192.0.2.17/iqn.test/0?id=owner").unwrap();
+        let owner_uri = Url::parse("iscsi://192.0.2.17/iqn.test/0").unwrap();
         let before_login = ISCSIStorage::canonical_uri_at(&owner_uri, &state.root)
             .await
             .unwrap();
@@ -612,7 +668,7 @@ mod tests {
         resolve_synthetic(&transform, "owner", owner_uri.as_str())
             .await
             .unwrap();
-        let alias = "iscsi://192.0.2.18:3260/iqn.test/lun1?id=borrower";
+        let alias = "iscsi://192.0.2.18:3260/iqn.test/lun1";
         let path = resolve_synthetic(&transform, "borrower", alias)
             .await
             .unwrap();
@@ -1011,15 +1067,97 @@ mod tests {
     }
 
     #[test]
-    fn invalid_lun_is_an_error_not_lun_zero() {
-        for lun in ["lunx", "abc", "-1"] {
-            let uri = Url::parse(&format!("iscsi://127.0.0.1/iqn.test/{lun}")).unwrap();
-            assert!(
-                ISCSITarget::try_from(&uri)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("Invalid iSCSI LUN")
-            );
+    fn accepts_well_formed_iscsi_uris() {
+        for (input, host, lun) in [
+            (
+                "iscsi://san/iqn.2026-03.com.fyrastack:boot/0",
+                "san:3260",
+                0,
+            ),
+            (
+                "iscsi://san:3261/iqn.2026-03.com.fyrastack:boot/7",
+                "san:3261",
+                7,
+            ),
+            (
+                "iscsi://[::1]/iqn.2026-03.com.fyrastack:boot/lun2",
+                "[::1]:3260",
+                2,
+            ),
+            (
+                "iscsi://san/iqn.2026-03.com.fyrastack:boot/4294967295",
+                "san:3260",
+                u32::MAX,
+            ),
+        ] {
+            let target = ISCSITarget::parse_uri(input).unwrap_or_else(|error| {
+                panic!("rejected {input}: {error:#}");
+            });
+            assert_eq!(target.host, host, "{input}");
+            assert_eq!(target.iqn, "iqn.2026-03.com.fyrastack:boot", "{input}");
+            assert_eq!(target.lun, lun, "{input}");
         }
+    }
+
+    #[test]
+    fn rejects_malformed_iscsi_uris_instead_of_guessing_lun_0() {
+        for input in [
+            // LUNs that used to quietly become LUN 0
+            "iscsi://san/iqn.x:tgt/lun-1",
+            "iscsi://san/iqn.x:tgt/-1",
+            "iscsi://san/iqn.x:tgt/+1",
+            "iscsi://san/iqn.x:tgt/1a",
+            "iscsi://san/iqn.x:tgt/0x1",
+            "iscsi://san/iqn.x:tgt/4294967296",
+            "iscsi://san/iqn.x:tgt/lun",
+            "iscsi://san/iqn.x:tgt/",
+            "iscsi://san/iqn.x:tgt",
+            "iscsi://san/",
+            "iscsi://san",
+            // extra segments used to get ignored
+            "iscsi://san/iqn.x:tgt/1/garbage",
+            "iscsi://san/iqn.x:tgt/1/",
+            "iscsi://san//1",
+            "iscsi:///iqn.x:tgt/1",
+            "iscsi://san/iqn.x:tgt/1?id=disk",
+            "iscsi://san/iqn.x:tgt/1#frag",
+            // encoded names aren't decoded, so they'd log into the wrong target
+            "iscsi://san/iqn.x%3Atgt/1",
+            "iscsi://san/iqn.x:has space/1",
+            "iscsi://s%61n/iqn.x:tgt/1",
+        ] {
+            let error = ISCSITarget::parse_uri(input);
+            assert!(error.is_err(), "accepted {input}");
+            if let Ok(uri) = Url::parse(input) {
+                assert!(ISCSITarget::try_from(&uri).is_err(), "accepted {input}");
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_iscsi_uris_the_url_parser_would_rewrite() {
+        for input in [
+            "iscsi://san/iqn.x:other/../iqn.x:tgt/1",
+            "iscsi://san/./iqn.x:tgt/1",
+            "iscsi://san/iqn.x:tgt/\t1",
+            " iscsi://san/iqn.x:tgt/1",
+            "ISCSI://san/iqn.x:tgt/1",
+        ] {
+            assert!(ISCSITarget::parse_uri(input).is_err(), "accepted {input:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_lun_fails_before_any_login() {
+        let uri = Url::parse("iscsi://192.0.2.17/iqn.test/1a").unwrap();
+        let error = ISCSIStorage.canonical_uri(&uri).await.unwrap_err();
+        assert!(error.to_string().contains("LUN"), "{error:#}");
+        drop(
+            ISCSIStorage
+                .acquire(&uri)
+                .await
+                .expect_err("acquire must fail"),
+        );
+        drop(ISCSIStorage.resource_key(&uri).unwrap_err());
     }
 }
