@@ -74,6 +74,9 @@ left over from a crashed agent still answers there, the start is refused and
 the orphan's storage and runtime directory are left alone. Stop or kill the
 orphan first.
 
+The single-instance lockfile (`/var/lock/odorobo.lock`) is an flock, so an
+agent that was killed outright doesn't block the next start.
+
 The scheduler tracks which node owns a VM's cleanup by libp2p peer ID, so each
 node keeps a persistent identity key at `/var/lib/odorobo/peer-key`
 (`--peer-key-path` or `ODOROBO_PEER_KEY_PATH`). This lets a restarted agent
