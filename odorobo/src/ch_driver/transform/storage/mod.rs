@@ -371,10 +371,10 @@ impl Default for StorageDriverTransformer {
 }
 
 fn raw_uri_scheme(path: &str) -> Option<String> {
-    // The URL parser ignores these characters in parts of its input and trims
-    // leading C0 controls and spaces. Mirror only that preprocessing to
-    // recognize malformed supported URIs. Validation still uses `path` as-is.
-    // Trailing trimming is skipped since it can never change the scheme.
+    // the URL parser ignores these characters in parts of its input and trims
+    // leading C0 controls and spaces. we only mirror that preprocessing so we can
+    // spot malformed supported URIs. validation still uses `path` as-is.
+    // we skip trailing trimming since it can never change the scheme
     let normalized: String = path
         .chars()
         .filter(|&character| !matches!(character, '\t' | '\n' | '\r'))
@@ -394,9 +394,9 @@ fn raw_uri_scheme(path: &str) -> Option<String> {
 fn parse_storage_uri(path: &str) -> Result<Option<Url>> {
     match Url::parse(path) {
         Ok(uri) => {
-            // Check every URL the parser classifies as RBD against the original
-            // input. This rejects casing and parser cleanup/normalization rather
-            // than silently mapping a repaired URI.
+            // check every URL the parser thinks is RBD against the original
+            // input. this rejects casing and parser cleanup/normalization instead of
+            // quietly mapping a fixed-up URI
             if uri.scheme() == "rbd" {
                 rbd::RbdImage::parse_uri(path)?;
             }
@@ -410,8 +410,8 @@ fn parse_storage_uri(path: &str) -> Result<Option<Url>> {
         {
             Err(eyre!("Invalid supported storage URI: {error}"))
         }
-        // plain local paths like `/var/lib/disk.img` are expected to land here
-        // and are left unchanged. Only warn when the input looks like a URI.
+        // plain local paths like `/var/lib/disk.img` are supposed to land here
+        // and get left alone. only warn when the input looks like a URI
         Err(error) => {
             if let Some(scheme) = raw_uri_scheme(path) {
                 warn!(

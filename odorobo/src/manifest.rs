@@ -387,7 +387,7 @@ pub struct CloudInit {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Vsock {
-    /// optional guest CID. If it's left out, the agent picks one and saves it
+    /// optional guest CID. if it's left out, the agent picks one and saves it
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guest_cid: Option<u32>,
 }
