@@ -341,6 +341,10 @@ fn allocate_vsock_cid(
         return Ok(Some(reservation));
     }
     vsock_cids.release(vmid, None)?;
+    // a CID observed somewhere else isn't in use here, so don't report it
+    if let Some(observed) = manifest.observed.as_mut() {
+        observed.vsock_guest_cid = None;
+    }
     Ok(None)
 }
 
