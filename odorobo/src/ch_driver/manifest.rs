@@ -319,6 +319,7 @@ mod tests {
             mac_address: Some("02:00:00:00:00:01".to_owned()),
             address: None,
             ports: Vec::new(),
+            uplink: false,
         });
         manifest.desired.networks.push(crate::manifest::Nic {
             id: "public".to_owned(),

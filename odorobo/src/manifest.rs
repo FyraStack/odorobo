@@ -50,6 +50,12 @@ pub enum ManifestError {
 
     #[error("network {0} must define an id")]
     NetworkWithoutId(usize),
+    #[error("network {0} joins the uplink and needs a static address")]
+    UplinkNicWithoutAddress(usize),
+    #[error("network {0} joins the uplink, which requires an OCI rootfs")]
+    UplinkNicRequiresRootfs(usize),
+    #[error("network {0} joins the uplink and cannot publish ports")]
+    UplinkNicWithPorts(usize),
     #[error("network {0} publishes ports, which requires an OCI rootfs")]
     PortForwardingRequiresRootfs(usize),
     #[error("host port {0} is published more than once")]
@@ -318,6 +324,18 @@ impl DesiredState {
             if nic.id.trim().is_empty() {
                 return Err(ManifestError::NetworkWithoutId(index));
             }
+            if nic.uplink {
+                if nic.address.is_none() {
+                    return Err(ManifestError::UplinkNicWithoutAddress(index));
+                }
+                if self.rootfs.is_none() {
+                    return Err(ManifestError::UplinkNicRequiresRootfs(index));
+                }
+                if !nic.ports.is_empty() {
+                    return Err(ManifestError::UplinkNicWithPorts(index));
+                }
+                continue;
+            }
             if nic.ports.is_empty() {
                 continue;
             }
@@ -472,6 +490,9 @@ pub struct Nic {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(with = "Vec<String>")]
     pub ports: Vec<PortMapping>,
+    /// Attaches this NIC to the node's public uplink instead of a network.
+    #[serde(default)]
+    pub uplink: bool,
 }
 
 impl Nic {
@@ -889,6 +910,7 @@ mod tests {
             mac_address: Some("02:00:00:00:00:01".to_owned()),
             address: None,
             ports: vec!["8080:80".parse().expect("valid mapping")],
+            uplink: false,
         });
         assert_eq!(
             manifest.validate(),
@@ -923,6 +945,45 @@ mod tests {
             .ports
             .push("8080:80".parse().expect("valid mapping"));
         assert_eq!(manifest.validate(), Ok(()));
+    }
+
+    #[test]
+    fn validates_uplink_nics() {
+        let mut manifest = minimal_manifest();
+        manifest.desired.networks.push(Nic {
+            id: "public".to_owned(),
+            address: Some("144.225.80.11".parse().expect("valid address")),
+            uplink: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            manifest.validate(),
+            Err(ManifestError::UplinkNicRequiresRootfs(0))
+        );
+
+        manifest.desired.rootfs = Some(crate::manifest::Rootfs {
+            oci: "docker://registry.fedoraproject.org/fedora:latest".to_owned(),
+            mode: RootfsMode::ReadOnly,
+            stdin: false,
+            entrypoint: None,
+            cmd: None,
+        });
+        assert_eq!(manifest.validate(), Ok(()));
+
+        manifest.desired.networks[0]
+            .ports
+            .push("8080:80".parse().expect("valid mapping"));
+        assert_eq!(
+            manifest.validate(),
+            Err(ManifestError::UplinkNicWithPorts(0))
+        );
+
+        manifest.desired.networks[0].ports.clear();
+        manifest.desired.networks[0].address = None;
+        assert_eq!(
+            manifest.validate(),
+            Err(ManifestError::UplinkNicWithoutAddress(0))
+        );
     }
 
     #[test]

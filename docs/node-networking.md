@@ -123,6 +123,7 @@ networks only. Its VRF device is `vrfdefault` (the id is always `default`).
 | `network.dhcp_config` | optional dnsmasq pool on that bridge; needs `network_mode` |
 | `network.evpn.underlay` | the fabric's underlay CIDR; the node's one local address inside it becomes its VTEP. Without `evpn`, routed networks stay node-local VRFs with no VXLAN devices |
 | `network.evpn.asn` | BGP autonomous system of the fabric, default `65000`. Every node uses the same value |
+| `network.uplink` | optional; the node's public segment for guest addresses: `interface`, `pool`, `gateway`, optional `mtu`. The interface moves into `vrfpublic` (table `33554433`), stays unnumbered, and proxy ARP serves the pool. Without it a NIC with `uplink: true` is rejected, and nothing is announced |
 
 The whole file can be the same on every node; the VTEP comes from each node's own interfaces.
 

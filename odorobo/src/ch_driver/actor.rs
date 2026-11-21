@@ -17,7 +17,7 @@ use crate::{
     network::NetworkProvider,
     networking::{
         actor::NetworkAgentActor,
-        messages::{AttachNic, LookupNetwork, PublishPorts},
+        messages::{AttachNic, GetUplink, LookupNetwork, PublishPorts},
     },
 };
 use cloud_hypervisor_client::models::VmConfig;
@@ -1081,8 +1081,9 @@ struct NicPlan {
     mac_address: String,
     address: Option<Ipv4Addr>,
     gateway: Option<Ipv4Addr>,
-    netmask: Option<Ipv4Addr>,
+    prefix_len: Option<u8>,
     mtu: Option<u16>,
+    uplink: bool,
 }
 
 /// Resolves manifest NICs against the agent's network objects.
@@ -1102,6 +1103,37 @@ async fn resolve_nics(vmid: ulid::Ulid, manifest: Option<&VmManifest>) -> Result
         .ok_or_else(|| eyre!("network actor is not running; VM networks cannot be resolved"))?;
     let mut plans = Vec::with_capacity(manifest.desired.networks.len());
     for nic in &manifest.desired.networks {
+        if nic.uplink {
+            let address = nic.address.ok_or_else(|| {
+                eyre!("NIC {} joins the uplink; it needs a static address", nic.id)
+            })?;
+            let reply = actor.ask(GetUplink).await.map_err(|err| eyre!(err))?;
+            let uplink = reply.uplink.ok_or_else(|| {
+                eyre!(
+                    "NIC {} joins the uplink, but this node has no uplink configured",
+                    nic.id
+                )
+            })?;
+            if !uplink.pool.contains(&address) {
+                return Err(eyre!(
+                    "NIC {} asks for {address}, outside the uplink pool {} on {}",
+                    nic.id,
+                    uplink.pool,
+                    uplink.interface
+                ));
+            }
+            plans.push(NicPlan {
+                network_id: nic.id.clone(),
+                tap_name: deterministic_tap_name(&vmid.to_string(), &nic.id),
+                mac_address: nic.mac(manifest.id),
+                address: Some(address),
+                gateway: Some(uplink.gateway),
+                prefix_len: Some(32),
+                mtu: Some(uplink.mtu),
+                uplink: true,
+            });
+            continue;
+        }
         let reply = actor
             .ask(LookupNetwork { id: nic.id.clone() })
             .await
@@ -1124,8 +1156,9 @@ async fn resolve_nics(vmid: ulid::Ulid, manifest: Option<&VmManifest>) -> Result
                     mac_address: nic.mac(manifest.id),
                     address: Some(address),
                     gateway: Some(network.gateway()),
-                    netmask: Some(network.subnet.netmask()),
+                    prefix_len: Some(network.subnet.prefix_len()),
                     mtu: Some(network.mtu()),
+                    uplink: false,
                 }
             }
             NetworkProvider::Bridged => {
@@ -1142,8 +1175,9 @@ async fn resolve_nics(vmid: ulid::Ulid, manifest: Option<&VmManifest>) -> Result
                     mac_address: nic.mac(manifest.id),
                     address: None,
                     gateway: None,
-                    netmask: None,
+                    prefix_len: None,
                     mtu: None,
+                    uplink: false,
                 }
             }
         };
@@ -1153,18 +1187,14 @@ async fn resolve_nics(vmid: ulid::Ulid, manifest: Option<&VmManifest>) -> Result
 }
 
 /// Guest-side NIC configuration for the config document.
-fn guest_nic_options(
-    plans: &[NicPlan],
-) -> Result<Vec<crate::ch_driver::containers::GuestNicOptions>> {
+fn guest_nic_options(plans: &[NicPlan]) -> Vec<crate::ch_driver::containers::GuestNicOptions> {
     let mut options = Vec::new();
     for plan in plans {
-        let (Some(address), Some(gateway), Some(netmask)) =
-            (plan.address, plan.gateway, plan.netmask)
+        let (Some(address), Some(gateway), Some(prefix_len)) =
+            (plan.address, plan.gateway, plan.prefix_len)
         else {
             continue;
         };
-        let prefix_len = u8::try_from(u32::from(netmask).count_ones())
-            .map_err(|_| eyre!("netmask {netmask} has more bits than a prefix can hold"))?;
         options.push(crate::ch_driver::containers::GuestNicOptions {
             mac_address: plan.mac_address.clone(),
             address,
@@ -1173,7 +1203,13 @@ fn guest_nic_options(
             mtu: plan.mtu,
         });
     }
-    Ok(options)
+    options
+}
+
+/// Netmask of a prefix length, for the `ip=` token of a disk VM.
+fn netmask(prefix_len: u8) -> Ipv4Addr {
+    let shift = 32_u32.saturating_sub(u32::from(prefix_len));
+    Ipv4Addr::from(u32::MAX.checked_shl(shift).unwrap_or(0))
 }
 
 /// Sets the guest's static network on the kernel command line.
@@ -1206,9 +1242,10 @@ fn apply_nic_cmdline(config: &mut VmConfig, plans: &[NicPlan], guest_configures_
         }
     } else {
         for (index, plan) in plans.iter().enumerate() {
-            if let (Some(address), Some(gateway), Some(netmask)) =
-                (plan.address, plan.gateway, plan.netmask)
+            if let (Some(address), Some(gateway), Some(prefix_len)) =
+                (plan.address, plan.gateway, plan.prefix_len)
             {
+                let netmask = netmask(prefix_len);
                 tokens.push(format!("ip={address}::{gateway}:{netmask}::eth{index}:off"));
             }
         }
@@ -1233,6 +1270,7 @@ async fn attach_nics(vmid: ulid::Ulid, plans: &[NicPlan]) -> Result<()> {
                 tap_name: plan.tap_name.clone(),
                 mac_address: plan.mac_address.clone(),
                 address: plan.address,
+                uplink: plan.uplink,
             })
             .await
             .map_err(|err| eyre!(err))
@@ -1352,7 +1390,7 @@ impl VMActor {
         if let Some(manifest) = &vm_config
             && let Some(rootfs) = &manifest.desired.rootfs
         {
-            let nic_network = guest_nic_options(&nic_plan)?;
+            let nic_network = guest_nic_options(&nic_plan);
             self.start_rootfs(vmid, rootfs, image, &nic_network).await?;
         }
 
