@@ -160,7 +160,7 @@ impl SchedulerActor {
     ) {
         match command {
             super::VmLifecycleCommand::Shutdown => {
-                // The guest is powered off, but the VMM actor and VM intent remain.
+                tracing::trace!(?vmid, "The guest is powered off, but the VMM actor and VM intent remain.");
             }
             super::VmLifecycleCommand::Delete => self.remove_vm_intent(vmid),
         }
