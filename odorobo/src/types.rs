@@ -66,6 +66,14 @@ impl Default for StorageUri {
     }
 }
 
+#[derive(Serialize, Deserialize, Debug, JsonSchema, Default, Clone)]
+pub struct DeleteVMQuery {
+    /// Drop the VM's records even if its owner node is gone. Only use this when
+    /// the node is really dead, since a partitioned node keeps running the VM.
+    #[serde(default)]
+    pub force: bool,
+}
+
 #[derive(Serialize, Deserialize, Debug, JsonSchema, OperationIo, Clone)]
 pub struct CreateVMRequest {
     /// Provider-neutral VM intent to create.

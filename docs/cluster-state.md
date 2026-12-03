@@ -17,12 +17,19 @@ Configuration is available through CLI, environment, or `config.json`:
   `http://127.0.0.1:2379`.
 - `etcd_username` and `ODOROBO_ETCD_PASSWORD` — optional authentication.
 - `etcd_tls` and `etcd_ca_file` — enable TLS and select the CA PEM file.
+- `etcd_cert_file` and `etcd_key_file` — optional client certificate and key
+  for etcd clusters that require mTLS. Set both or neither.
 - `etcd_timeout_ms` — request/connect timeout, default `5000`.
-- `etcd_retries` — connection attempts, default `3`.
+- `etcd_connect_attempts` — attempts for the first connection, default `3`.
 
-Passwords are not logged. Startup fails if etcd is unavailable or the initial
-status request fails; Odorobo does not fall back to writable process-local state.
-Health is exposed through the state-store API.
+Passwords are not logged or serialized and are zeroed in memory when dropped.
+Startup fails if etcd is unavailable or the initial status request fails;
+Odorobo does not fall back to writable process-local state.
+
+Placements name their owner by node name: the configured `hostname`, else the
+system hostname, else `/etc/machine-id`. An agent with none of those refuses to
+start. Two agents reporting the same node name make that owner ambiguous, and
+the scheduler refuses to act on its VMs until the names are fixed.
 
 ## Mutation and outage behavior
 
@@ -39,12 +46,22 @@ stopping intent is rejected. A timed-out or ambiguous write/dispatch is not
 destructively compensated. An agent checks the exact manifest, owner,
 generation, and active lifecycle before using a cached actor or starting a
 runtime. A runtime that fails to start releases its claimed runtime directory,
-so the create can be retried.
+so the create can be retried. When the agent rejects a create and confirms that
+no runtime directory is left behind, the scheduler compare-and-deletes the exact
+active pair it wrote, so a failed create doesn't leave intent nothing will act
+on. A create confirmation only maps the VM actor when its generation still
+matches the durable placement.
+
+The agent waits for a VM to boot off its own message loop, so a slow start
+doesn't hold up status polling or other requests.
 
 Agent startup does not spawn VMs from etcd. Scheduler startup loads paired
 intent, while actor discovery remains observational: it does not recreate a VM
 or assign an unplaced manifest. A durable placement is not reassigned merely
 because its owner is unreachable.
+
+Live migration is refused for VMs with durable state, since nothing moves their
+placement to the destination yet.
 
 Shutdown and delete first persist a stop marker, then contact only the recorded
 owner, which validates the marker before tearing anything down:
@@ -75,6 +92,13 @@ incomplete pair is rejected and retained for investigation. An etcd error
 during that final transaction can have an ambiguous outcome; retry rather than
 compensating destructively. If both VM records are absent, delete and shutdown
 return success without dispatch.
+
+When the owner node is gone for good, `DELETE /vms/<vmid>?force=true` (or
+`odoroboctl delete --force`) finalizes the delete without contacting it. Force
+only applies when no agent with the owner's name is known to the scheduler, not
+when the name is ambiguous. The operator is vouching that the node is dead: a
+partitioned node that comes back would keep running the VM, and its runtime
+directory has to be cleaned up by hand.
 
 Shutdown and delete currently finalize identically: there is no stopped-VM
 record, so a shut-down VM is removed from durable state and is started again

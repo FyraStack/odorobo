@@ -1,10 +1,10 @@
 use std::{collections::BTreeMap, fmt::Display, sync::Arc, time::Duration};
 
-use async_trait::async_trait;
 use etcd_client::{
-    Certificate, Client, Compare, CompareOp, ConnectOptions, GetOptions, TlsOptions, Txn, TxnOp,
-    TxnOpResponse,
+    Certificate, Client, Compare, CompareOp, ConnectOptions, GetOptions, Identity, TlsOptions, Txn,
+    TxnOp, TxnOpResponse,
 };
+use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
 use tokio::sync::RwLock;
@@ -209,25 +209,6 @@ fn pair_awaits_finalization(
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StoreHealth {
-    pub healthy: bool,
-    pub message: String,
-}
-
-#[async_trait]
-pub trait ClusterStateStore: Send + Sync {
-    async fn put<T: Serialize + Send + Sync>(&self, key: &str, value: &T)
-    -> Result<(), StateError>;
-    async fn get<T: DeserializeOwned + Send>(&self, key: &str) -> Result<Option<T>, StateError>;
-    async fn list<T: DeserializeOwned + Send>(
-        &self,
-        prefix: &str,
-    ) -> Result<Vec<(String, T)>, StateError>;
-    async fn delete(&self, key: &str) -> Result<(), StateError>;
-    async fn health(&self) -> StoreHealth;
-}
-
 pub fn key<T: Display + ?Sized>(prefix: &str, id: &T) -> String {
     format!("{prefix}/{id}")
 }
@@ -237,31 +218,43 @@ pub struct EtcdStateStore {
     client: Arc<Client>,
 }
 
-impl EtcdStateStore {
-    pub async fn connect(
-        endpoints: &[String],
-        username: Option<&str>,
-        password: Option<&str>,
-        tls: Option<TlsConfig>,
-        timeout: Duration,
-        retries: u32,
-    ) -> Result<Self, StateError> {
-        let mut options = ConnectOptions::default()
-            .with_timeout(timeout)
-            .with_connect_timeout(timeout);
-        if let (Some(user), Some(pass)) = (username, password) {
-            options = options.with_user(user, pass);
+fn read_pem(path: &str, what: &str) -> Result<Vec<u8>, StateError> {
+    std::fs::read(path).map_err(|error| StateError::Backend(format!("read etcd {what}: {error}")))
+}
+
+impl TlsConfig {
+    fn options(&self) -> Result<TlsOptions, StateError> {
+        let ca = Certificate::from_pem(read_pem(&self.ca_file, "CA file")?);
+        let mut options = TlsOptions::new().ca_certificate(ca);
+        if let Some(identity) = &self.client_identity {
+            options = options.identity(Identity::from_pem(
+                read_pem(&identity.cert_file, "client certificate")?,
+                read_pem(&identity.key_file, "client key")?,
+            ));
         }
-        if let Some(tls) = tls {
-            let ca = std::fs::read(&tls.ca_file)
-                .map_err(|error| StateError::Backend(format!("read etcd CA file: {error}")))?;
-            options = options.with_tls(TlsOptions::new().ca_certificate(Certificate::from_pem(ca)));
+        Ok(options)
+    }
+}
+
+impl EtcdStateStore {
+    pub async fn connect(settings: &EtcdSettings) -> Result<Self, StateError> {
+        let mut options = ConnectOptions::default()
+            .with_timeout(settings.timeout)
+            .with_connect_timeout(settings.timeout);
+        if let Some(credentials) = &settings.credentials {
+            options = options.with_user(
+                credentials.username.as_str(),
+                credentials.password.expose_secret(),
+            );
+        }
+        if let Some(tls) = &settings.tls {
+            options = options.with_tls(tls.options()?);
         }
 
-        let attempts = retries.max(1);
+        let attempts = settings.connect_attempts.max(1);
         let mut last_error = None;
         for attempt in 0..attempts {
-            let result = match Client::connect(endpoints, Some(options.clone())).await {
+            let result = match Client::connect(&settings.endpoints, Some(options.clone())).await {
                 Ok(mut client) => client.status().await.map(|_| client),
                 Err(error) => Err(error),
             };
@@ -430,7 +423,7 @@ impl EtcdStateStore {
         }
     }
 
-    async fn complete_vm_stop(&self, expected: &PlacementRecord) -> Result<(), StateError> {
+    async fn delete_exact_pair(&self, expected: &PlacementRecord) -> Result<(), StateError> {
         let manifest_key = key(VM_MANIFESTS_PREFIX, &expected.vmid);
         let placement_key = key(PLACEMENT_PREFIX, &expected.vmid);
         let raw = self.read_vm_pair(expected.vmid).await?;
@@ -470,17 +463,8 @@ pub enum StateStore {
 }
 
 impl StateStore {
-    pub async fn connect(
-        endpoints: &[String],
-        username: Option<&str>,
-        password: Option<&str>,
-        tls: Option<TlsConfig>,
-        timeout: Duration,
-        retries: u32,
-    ) -> Result<Self, StateError> {
-        Ok(Self::Etcd(
-            EtcdStateStore::connect(endpoints, username, password, tls, timeout, retries).await?,
-        ))
+    pub async fn connect(settings: &EtcdSettings) -> Result<Self, StateError> {
+        Ok(Self::Etcd(EtcdStateStore::connect(settings).await?))
     }
 
     pub async fn list_vm_state<T: DeserializeOwned + Send>(
@@ -588,8 +572,22 @@ impl StateStore {
         if expected.lifecycle == PlacementLifecycle::Active {
             return Err(StateError::Conflict);
         }
+        self.delete_exact_pair(expected).await
+    }
+
+    pub async fn discard_failed_create(
+        &self,
+        expected: &PlacementRecord,
+    ) -> Result<(), StateError> {
+        if expected.lifecycle != PlacementLifecycle::Active {
+            return Err(StateError::Conflict);
+        }
+        self.delete_exact_pair(expected).await
+    }
+
+    async fn delete_exact_pair(&self, expected: &PlacementRecord) -> Result<(), StateError> {
         match self {
-            Self::Etcd(store) => store.complete_vm_stop(expected).await,
+            Self::Etcd(store) => store.delete_exact_pair(expected).await,
             Self::Memory(store) => {
                 let mut values = store.values.write().await;
                 let raw = MemoryStateStore::pair_from(&values, expected.vmid);
@@ -604,8 +602,8 @@ impl StateStore {
     }
 }
 
-#[async_trait]
-impl ClusterStateStore for StateStore {
+#[cfg(test)]
+impl StateStore {
     async fn put<T: Serialize + Send + Sync>(
         &self,
         key: &str,
@@ -622,36 +620,43 @@ impl ClusterStateStore for StateStore {
             Self::Memory(store) => store.get(key).await,
         }
     }
-    async fn list<T: DeserializeOwned + Send>(
-        &self,
-        prefix: &str,
-    ) -> Result<Vec<(String, T)>, StateError> {
-        match self {
-            Self::Etcd(store) => store.list(prefix).await,
-            Self::Memory(store) => store.list(prefix).await,
-        }
-    }
     async fn delete(&self, key: &str) -> Result<(), StateError> {
         match self {
             Self::Etcd(store) => store.delete(key).await,
             Self::Memory(store) => store.delete(key).await,
         }
     }
-    async fn health(&self) -> StoreHealth {
-        match self {
-            Self::Etcd(store) => store.health().await,
-            Self::Memory(store) => store.health().await,
-        }
-    }
+}
+
+#[derive(Debug, Clone)]
+pub struct EtcdSettings {
+    pub endpoints: Vec<String>,
+    pub credentials: Option<EtcdCredentials>,
+    pub tls: Option<TlsConfig>,
+    pub timeout: Duration,
+    pub connect_attempts: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct EtcdCredentials {
+    pub username: String,
+    pub password: SecretString,
 }
 
 #[derive(Debug, Clone)]
 pub struct TlsConfig {
     pub ca_file: String,
+    pub client_identity: Option<ClientIdentity>,
 }
 
-#[async_trait]
-impl ClusterStateStore for EtcdStateStore {
+#[derive(Debug, Clone)]
+pub struct ClientIdentity {
+    pub cert_file: String,
+    pub key_file: String,
+}
+
+#[cfg(test)]
+impl EtcdStateStore {
     async fn put<T: Serialize + Send + Sync>(
         &self,
         key: &str,
@@ -672,47 +677,12 @@ impl ClusterStateStore for EtcdStateStore {
         Ok(Some(decode_record(value.value())?))
     }
 
-    async fn list<T: DeserializeOwned + Send>(
-        &self,
-        prefix: &str,
-    ) -> Result<Vec<(String, T)>, StateError> {
-        let prefix = list_prefix(prefix);
-        let response = self
-            .client()
-            .get(prefix.as_str(), Some(GetOptions::new().with_prefix()))
-            .await
-            .map_err(backend_error)?;
-        response
-            .kvs()
-            .iter()
-            .map(|value| {
-                Ok((
-                    value.key_str().map_err(backend_error)?.to_owned(),
-                    decode_record(value.value())?,
-                ))
-            })
-            .collect()
-    }
-
     async fn delete(&self, key: &str) -> Result<(), StateError> {
         self.client()
             .delete(key, None)
             .await
             .map(|_| ())
             .map_err(backend_error)
-    }
-
-    async fn health(&self) -> StoreHealth {
-        match self.client().status().await {
-            Ok(_) => StoreHealth {
-                healthy: true,
-                message: "etcd is reachable".to_owned(),
-            },
-            Err(error) => StoreHealth {
-                healthy: false,
-                message: format!("etcd health check failed: {error}"),
-            },
-        }
     }
 }
 
@@ -749,8 +719,8 @@ impl MemoryStateStore {
     }
 }
 
-#[async_trait]
-impl ClusterStateStore for MemoryStateStore {
+#[cfg(test)]
+impl MemoryStateStore {
     async fn put<T: Serialize + Send + Sync>(
         &self,
         key: &str,
@@ -784,19 +754,13 @@ impl ClusterStateStore for MemoryStateStore {
         self.values.write().await.remove(key);
         Ok(())
     }
-    async fn health(&self) -> StoreHealth {
-        StoreHealth {
-            healthy: true,
-            message: "memory store is healthy".to_owned(),
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        ClusterStateStore, MemoryStateStore, PLACEMENT_PREFIX, PlacementLifecycle, PlacementRecord,
-        StateError, StateStore, StopIntent, VM_MANIFESTS_PREFIX, key,
+        MemoryStateStore, PLACEMENT_PREFIX, PlacementLifecycle, PlacementRecord, StateError,
+        StateStore, StopIntent, VM_MANIFESTS_PREFIX, key,
     };
     use std::time::Duration;
     use ulid::Ulid;
@@ -816,9 +780,15 @@ mod tests {
             .map(str::to_owned)
             .collect();
         Some(
-            StateStore::connect(&endpoints, None, None, None, Duration::from_secs(5), 3)
-                .await
-                .expect("connect to test etcd"),
+            StateStore::connect(&super::EtcdSettings {
+                endpoints,
+                credentials: None,
+                tls: None,
+                timeout: Duration::from_secs(5),
+                connect_attempts: 3,
+            })
+            .await
+            .expect("connect to test etcd"),
         )
     }
 
@@ -1036,6 +1006,42 @@ mod tests {
         );
     }
     store_scenario!(delete_escalation, delete_takes_over_a_stuck_shutdown);
+
+    async fn failed_create_discards_only_its_own_active_pair(store: &StateStore) {
+        let vmid = Ulid::generate();
+        let (_, placement) = create_pair(store, vmid).await;
+        let mut stale = placement.clone();
+        stale.generation = Some(Ulid::generate());
+        assert!(matches!(
+            store.discard_failed_create(&stale).await,
+            Err(StateError::Conflict)
+        ));
+        let deleting = store.begin_vm_stop(vmid, StopIntent::Delete).await.unwrap();
+        assert!(matches!(
+            store.discard_failed_create(&deleting).await,
+            Err(StateError::Conflict)
+        ));
+        assert!(matches!(
+            store.discard_failed_create(&placement).await,
+            Err(StateError::Conflict)
+        ));
+        store.complete_vm_stop(&deleting).await.unwrap();
+
+        let (_, placement) = create_pair(store, vmid).await;
+        store.discard_failed_create(&placement).await.unwrap();
+        store.discard_failed_create(&placement).await.unwrap();
+        assert!(
+            store
+                .get_vm_state::<serde_json::Value>(vmid)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    store_scenario!(
+        failed_create,
+        failed_create_discards_only_its_own_active_pair
+    );
 
     async fn completion_compare_rejects_stale_generation_and_retries_exactly(store: &StateStore) {
         let vmid = Ulid::generate();

@@ -26,7 +26,7 @@ use kameo::prelude::*;
 use stable_eyre::{Report, Result};
 use std::{ops::ControlFlow, sync::Arc, time::Duration};
 use sysinfo::System;
-use tracing::{error, info, trace, warn};
+use tracing::{error, info, warn};
 use ulid::Ulid;
 
 use kameo::error::PanicError;
@@ -53,6 +53,7 @@ pub struct AgentActor {
     // pub network_actor: ActorRef<NetworkAgentActor>,
     pub metadata: ObjectMetadata,
     pub state_store: Arc<StateStore>,
+    hostname: String,
 }
 
 impl AgentActor {
@@ -83,11 +84,25 @@ impl AgentActor {
             .ok_or_else(|| "durable VM state is missing".to_owned())?;
         if state.manifest.id != vmid
             || &state.placement != expected
-            || state.placement.node != self.config.get_hostname()
+            || state.placement.node != self.hostname
             || state.placement.lifecycle != lifecycle
             || manifest.is_some_and(|manifest| manifest != &state.manifest)
         {
             return Err("durable VM owner or lifecycle does not authorize this request".to_owned());
+        }
+        Ok(())
+    }
+
+    // nothing moves a VM's placement to the destination yet, so a migrated VM
+    // would keep getting stop requests sent to its old node
+    async fn ensure_not_durably_managed(&self, vmid: Ulid) -> std::result::Result<(), String> {
+        let state = self
+            .state_store
+            .get_vm_state::<serde_json::Value>(vmid)
+            .await
+            .map_err(|error| format!("unable to read durable VM state: {error}"))?;
+        if state.is_some() {
+            return Err("migrating a durably managed VM isn't supported yet".to_owned());
         }
         Ok(())
     }
@@ -113,29 +128,18 @@ impl AgentActor {
         Some(removed)
     }
 
-    async fn teardown_vm<F, Fut>(
+    async fn teardown_target(
         &mut self,
-        placement: &PlacementRecord,
+        placement: Option<&PlacementRecord>,
         lifecycle: PlacementLifecycle,
-        ask: F,
-    ) -> std::result::Result<(), String>
-    where
-        F: FnOnce(ActorRef<VMActor>) -> Fut,
-        Fut: Future<Output = std::result::Result<Option<String>, String>>,
-    {
+    ) -> std::result::Result<Option<ActorRef<VMActor>>, String> {
+        let placement = placement.ok_or("stop request is missing its durable stop fence")?;
         let vmid = placement.vmid;
         self.validate_vm_state(vmid, placement, lifecycle, None)
             .await?;
         let cached = self.vms.get(&vmid).map(|vm| vm.actor_ref.clone());
         if let Some(actor_ref) = cached.filter(ActorRef::is_alive) {
-            let result = tokio::time::timeout(VM_STOP_TIMEOUT, ask(actor_ref))
-                .await
-                .map_err(|_| "timed out waiting for VM actor teardown".to_owned())
-                .and_then(|reply| reply.and_then(|error| error.map_or(Ok(()), Err)));
-            if result.is_ok() {
-                self.remove_vm(vmid);
-            }
-            return result;
+            return Ok(Some(actor_ref));
         }
 
         // on_link_died drops dead actors too, but it might not have run yet
@@ -146,7 +150,84 @@ impl AgentActor {
         )
         .await
         .map_err(|_| "timed out tearing down uncached VM runtime".to_owned())?
-        .map_err(|error| format!("uncached VM runtime teardown is unconfirmed: {error:#}"))
+        .map_err(|error| format!("uncached VM runtime teardown is unconfirmed: {error:#}"))?;
+        Ok(None)
+    }
+
+    async fn await_actor_teardown<E: std::fmt::Display>(
+        teardown: impl Future<Output = std::result::Result<Option<String>, E>>,
+    ) -> Option<String> {
+        match tokio::time::timeout(VM_STOP_TIMEOUT, teardown).await {
+            Ok(Ok(error)) => error,
+            Ok(Err(error)) => Some(error.to_string()),
+            Err(_) => Some("timed out waiting for VM actor teardown".to_owned()),
+        }
+    }
+
+    async fn prepare_vm_actor(
+        &mut self,
+        msg: &CreateVM,
+        agent: &ActorRef<Self>,
+    ) -> std::result::Result<ActorRef<VMActor>, String> {
+        let vmid = msg.vmid;
+        let placement = msg
+            .placement
+            .as_ref()
+            .ok_or("create is missing its durable placement")?;
+        self.validate_vm_state(
+            vmid,
+            placement,
+            PlacementLifecycle::Active,
+            Some(&msg.config),
+        )
+        .await?;
+        if self
+            .vms
+            .get(&vmid)
+            .is_some_and(|existing| !existing.actor_ref.is_alive())
+        {
+            self.remove_vm(vmid);
+        }
+        if let Some(existing) = self.vms.get(&vmid) {
+            if existing.config != msg.config {
+                return Err("conflicting create for cached VM".to_owned());
+            }
+            return Ok(existing.actor_ref.clone());
+        }
+
+        let actor_ref = VMActor::spawn_link(agent, (vmid, Some(msg.config.clone()))).await;
+        self.insert_vm(
+            vmid,
+            VMCacheData {
+                actor_ref: actor_ref.clone(),
+                config: msg.config.clone(),
+                vcpus: msg.config.desired.compute.vcpus,
+                memory_bytes: msg.config.desired.compute.memory_bytes,
+            },
+        );
+        Ok(actor_ref)
+    }
+
+    async fn await_vm_startup(
+        vmid: Ulid,
+        actor_ref: ActorRef<VMActor>,
+        config: VmManifest,
+    ) -> CreateVMReply {
+        if let Err(error) = actor_ref
+            .wait_for_startup_with_result(|result| result.map_err(|error| error.to_string()))
+            .await
+        {
+            warn!(%error, %vmid, "Unable to start VM actor");
+            let runtime_absent = !VMInstance::runtime_dir_for(&vmid.to_string()).exists();
+            return CreateVMReply::rejected(error, runtime_absent);
+        }
+        Self::register_vm_actor(actor_ref.clone(), vmid);
+        info!(?vmid, "VM Spawned successfully");
+        CreateVMReply {
+            config: Some(config),
+            actor_id: Some(actor_ref.id()),
+            error: None,
+        }
     }
 
     // Kademlia registration can hang forever with no peers around, so it runs
@@ -186,6 +267,15 @@ impl Actor for AgentActor {
 
         info!(?peer_id, "Agent Actor started!");
 
+        let hostname = config
+            .get_hostname()
+            .ok_or_else(|| {
+                stable_eyre::eyre::eyre!(
+                    "no hostname configured and neither a system hostname nor /etc/machine-id is available"
+                )
+            })?
+            .to_owned();
+
         // spawn networking actor
         let network_actor: ActorRef<NetworkAgentActor> =
             NetworkAgentActor::spawn_link(&actor_ref, config.network.clone()).await;
@@ -204,6 +294,7 @@ impl Actor for AgentActor {
             status_history: StatusChangeHistory::new(),
             metadata: ObjectMetadata::default(),
             state_store,
+            hostname,
         })
     }
 
@@ -243,83 +334,12 @@ impl Actor for AgentActor {
 
 #[remote_message]
 impl Message<CreateVM> for AgentActor {
-    type Reply = CreateVMReply;
+    type Reply = DelegatedReply<CreateVMReply>;
 
     async fn handle(&mut self, msg: CreateVM, ctx: &mut Context<Self, Self::Reply>) -> Self::Reply {
-        let vmid = msg.vmid;
-        let Some(placement) = msg.placement.as_ref() else {
-            return CreateVMReply {
-                config: None,
-                actor_id: None,
-                error: Some("create is missing its durable placement".to_owned()),
-            };
-        };
-        if let Err(error) = self
-            .validate_vm_state(
-                vmid,
-                placement,
-                PlacementLifecycle::Active,
-                Some(&msg.config),
-            )
-            .await
-        {
-            return CreateVMReply {
-                config: None,
-                actor_id: None,
-                error: Some(error),
-            };
-        }
-        if self
-            .vms
-            .get(&vmid)
-            .is_some_and(|existing| !existing.actor_ref.is_alive())
-        {
-            self.remove_vm(vmid);
-        }
-        if let Some(existing) = self.vms.get(&vmid) {
-            if existing.config != msg.config {
-                return CreateVMReply {
-                    config: None,
-                    actor_id: None,
-                    error: Some("conflicting create for cached VM".to_owned()),
-                };
-            }
-            return CreateVMReply {
-                config: Some(existing.config.clone()),
-                actor_id: Some(existing.actor_ref.id().to_bytes()),
-                error: None,
-            };
-        }
-
-        let actor_ref =
-            VMActor::spawn_link(ctx.actor_ref(), (vmid, Some(msg.config.clone()))).await;
-        if let Err(error) = actor_ref
-            .wait_for_startup_with_result(|result| result.map_err(|error| error.to_string()))
-            .await
-        {
-            warn!(%error, %vmid, "Unable to start VM actor");
-            return CreateVMReply {
-                config: None,
-                actor_id: None,
-                error: Some(error),
-            };
-        }
-
-        Self::register_vm_actor(actor_ref.clone(), vmid);
-        self.insert_vm(
-            vmid,
-            VMCacheData {
-                actor_ref: actor_ref.clone(),
-                config: msg.config.clone(),
-                vcpus: msg.config.desired.compute.vcpus,
-                memory_bytes: msg.config.desired.compute.memory_bytes,
-            },
-        );
-        info!(?vmid, "VM Spawned successfully");
-        CreateVMReply {
-            config: Some(msg.config),
-            actor_id: Some(actor_ref.id().to_bytes()),
-            error: None,
+        match self.prepare_vm_actor(&msg, ctx.actor_ref()).await {
+            Ok(actor_ref) => ctx.spawn(Self::await_vm_startup(msg.vmid, actor_ref, msg.config)),
+            Err(error) => ctx.reply(CreateVMReply::rejected(error, false)),
         }
     }
 }
@@ -334,6 +354,12 @@ impl Message<MigrateVMReceive> for AgentActor {
         ctx: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
         let vmid = msg.vmid;
+        if let Err(error) = self.ensure_not_durably_managed(vmid).await {
+            return MigrateVMReceiveReply {
+                listening_address: String::new(),
+                error: Some(error),
+            };
+        }
         let actor_ref = VMActor::spawn_link(ctx.actor_ref(), (vmid, None)).await;
 
         Self::register_vm_actor(actor_ref.clone(), vmid);
@@ -372,72 +398,50 @@ impl Message<MigrateVMReceive> for AgentActor {
 
 #[remote_message]
 impl Message<DeleteVM> for AgentActor {
-    type Reply = DeleteVMReply;
+    type Reply = DelegatedReply<DeleteVMReply>;
 
-    async fn handle(
-        &mut self,
-        msg: DeleteVM,
-        _ctx: &mut Context<Self, Self::Reply>,
-    ) -> Self::Reply {
-        let Some(placement) = msg.placement.clone() else {
-            return DeleteVMReply {
-                error: Some("delete is missing its durable stop fence".to_owned()),
-            };
-        };
-        let request = msg.clone();
-        let result = self
-            .teardown_vm(
-                &placement,
-                PlacementLifecycle::Deleting,
-                |actor_ref| async move {
-                    actor_ref
-                        .ask(request)
-                        .await
-                        .map(|reply| reply.error)
-                        .map_err(|error| error.to_string())
-                },
-            )
+    async fn handle(&mut self, msg: DeleteVM, ctx: &mut Context<Self, Self::Reply>) -> Self::Reply {
+        let target = self
+            .teardown_target(msg.placement.as_ref(), PlacementLifecycle::Deleting)
             .await;
-        DeleteVMReply {
-            error: result.err(),
+        match target {
+            Ok(Some(actor_ref)) => ctx.spawn(async move {
+                let teardown = async move { actor_ref.ask(msg).await.map(|reply| reply.error) };
+                DeleteVMReply {
+                    error: Self::await_actor_teardown(teardown).await,
+                }
+            }),
+            Ok(None) => ctx.reply(DeleteVMReply { error: None }),
+            Err(error) => ctx.reply(DeleteVMReply { error: Some(error) }),
         }
     }
 }
 
 #[remote_message]
 impl Message<ShutdownVM> for AgentActor {
-    type Reply = ShutdownVMReply;
+    type Reply = DelegatedReply<ShutdownVMReply>;
 
     async fn handle(
         &mut self,
         msg: ShutdownVM,
-        _ctx: &mut Context<Self, Self::Reply>,
+        ctx: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
-        let Some(placement) = msg.placement.clone() else {
-            return ShutdownVMReply {
-                error: Some("shutdown is missing its durable stop fence".to_owned()),
-            };
-        };
-        trace!(?msg, "Requesting VM shutdown");
-        let request = msg.clone();
-        let result = self
-            .teardown_vm(
-                &placement,
-                PlacementLifecycle::Stopping,
-                |actor_ref| async move {
-                    actor_ref
-                        .ask(request)
-                        .await
-                        .map(|reply| reply.error)
-                        .map_err(|error| error.to_string())
-                },
-            )
+        let target = self
+            .teardown_target(msg.placement.as_ref(), PlacementLifecycle::Stopping)
             .await;
-        ShutdownVMReply {
-            error: result.err(),
+        match target {
+            Ok(Some(actor_ref)) => ctx.spawn(async move {
+                let teardown = async move { actor_ref.ask(msg).await.map(|reply| reply.error) };
+                ShutdownVMReply {
+                    error: Self::await_actor_teardown(teardown).await,
+                }
+            }),
+            Ok(None) => ctx.reply(ShutdownVMReply { error: None }),
+            Err(error) => ctx.reply(ShutdownVMReply { error: Some(error) }),
         }
     }
 }
+
 // forward GetVMInfo to VM actor
 #[remote_message]
 impl Message<GetVMInfo> for AgentActor {
@@ -530,7 +534,7 @@ impl Message<GetAgentStatus> for AgentActor {
             .saturating_add(self.config.get_reserved_vcpus());
         let used_ram = ByteSize::b(self.used_memory_bytes);
         let full_status = || AgentStatus {
-            hostname: self.config.get_hostname().to_owned(),
+            hostname: self.hostname.clone(),
             vcpus: self.vcpus,
             ram: self.memory,
             vms: {

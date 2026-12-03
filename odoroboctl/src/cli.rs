@@ -52,6 +52,9 @@ pub enum Command {
     Delete {
         /// VM ID in ULID format
         vmid: String,
+        /// Drop the VM's records even if its owner node is gone for good
+        #[arg(long)]
+        force: bool,
     },
 
     /// Shut down a VM by ID.
@@ -167,8 +170,8 @@ pub async fn run_command(cli: Cli) -> Result<()> {
                 print_api_error(response).await?;
             }
         }
-        Command::Delete { vmid } => {
-            let url = format!("{base_url}/vms/{vmid}");
+        Command::Delete { vmid, force } => {
+            let url = format!("{base_url}/vms/{vmid}?force={force}");
             let response = client.delete(&url).send().await?;
 
             print_message_response(response, "VM delete request sent successfully").await?;

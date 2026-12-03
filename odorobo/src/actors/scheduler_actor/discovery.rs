@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use kameo::prelude::*;
 use libp2p::futures::TryStreamExt;
-use stable_eyre::{Report, eyre::eyre};
+use stable_eyre::Report;
 use tracing::{trace, warn};
 
 use crate::actors::agent_actor::AgentActor;
@@ -57,15 +57,14 @@ impl SchedulerActor {
                     Err(_) => fails = fails.saturating_add(1),
                 }
             } else if let Ok(data) = actor_ref.ask(&GetVMInfo { vmid: None }).await {
-                let send_result = scheduler
+                if let Err(error) = scheduler
                     .tell(VmUpdated {
                         actor_ref: actor_ref.clone(),
                         data,
                     })
                     .send()
                     .await
-                    .map_err(|error| eyre!("failed to send VM update: {error}"));
-                if let Err(error) = send_result {
+                {
                     warn!(?error, "VM updater could not notify scheduler");
                     return;
                 }
@@ -81,14 +80,13 @@ impl SchedulerActor {
                     "can no longer reach vm actor, cleaning up cache entries"
                 );
 
-                let send_result = scheduler
+                if let Err(error) = scheduler
                     .tell(VmUpdaterStopped {
                         actor_id: actor_ref.id(),
                     })
                     .send()
                     .await
-                    .map_err(|error| eyre!("failed to send VM stop: {error}"));
-                if let Err(error) = send_result {
+                {
                     warn!(?error, "VM updater could not notify scheduler");
                 }
                 return;
@@ -141,7 +139,7 @@ impl SchedulerActor {
                     | AgentStatusUpdate::Delta { revision, .. } => *revision,
                 };
                 initial_status = false;
-                let send_result = scheduler
+                if let Err(error) = scheduler
                     .tell(AgentUpdated {
                         actor_id: actor_ref.id(),
                         actor_ref: actor_ref.clone(),
@@ -149,8 +147,7 @@ impl SchedulerActor {
                     })
                     .send()
                     .await
-                    .map_err(|error| eyre!("failed to send agent update: {error}"));
-                if let Err(error) = send_result {
+                {
                     warn!(?error, "agent updater could not notify scheduler");
                     return;
                 }
@@ -164,14 +161,13 @@ impl SchedulerActor {
                     ?actor_ref,
                     "can no longer reach agent actor, stopping updater"
                 );
-                let send_result = scheduler
+                if let Err(error) = scheduler
                     .tell(AgentUpdaterStopped {
                         actor_id: actor_ref.id(),
                     })
                     .send()
                     .await
-                    .map_err(|error| eyre!("failed to send agent stop: {error}"));
-                if let Err(error) = send_result {
+                {
                     warn!(?error, "agent updater could not notify scheduler");
                 }
                 return;

@@ -1,36 +1,27 @@
 use ahash::AHashMap;
 use clap::Parser;
 use ipnet::Ipv4Net;
+use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
-use std::{net::Ipv4Addr, sync::LazyLock};
+use stable_eyre::{Result, eyre::eyre};
+use std::{net::Ipv4Addr, sync::LazyLock, time::Duration};
 use sysinfo::System;
 use tracing::{info, warn};
 
+use crate::cluster_state::{ClientIdentity, EtcdCredentials, EtcdSettings, TlsConfig};
+
 const CONFIG_PATH: &str = "config.json";
 
-#[derive(Clone, PartialEq, Eq, Deserialize)]
-#[serde(transparent)]
-pub struct SecretString(String);
-
-impl SecretString {
-    #[must_use]
-    pub fn expose(&self) -> &str {
-        &self.0
-    }
+fn read_machine_id() -> Option<String> {
+    std::fs::read_to_string("/etc/machine-id")
+        .ok()
+        .map(|id| id.trim().to_owned())
+        .filter(|id| !id.is_empty())
 }
 
-impl std::fmt::Debug for SecretString {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("<redacted>")
-    }
-}
-
-impl std::str::FromStr for SecretString {
-    type Err = std::convert::Infallible;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Ok(Self(value.to_owned()))
-    }
+#[allow(clippy::unnecessary_wraps)]
+fn parse_secret(value: &str) -> Result<SecretString, std::convert::Infallible> {
+    Ok(SecretString::from(value))
 }
 
 fn default_bridge_name() -> String {
@@ -146,8 +137,8 @@ pub struct Config {
     /// Whether the manager should be enabled on this instance
     #[clap(long)]
     pub manager_enabled: Option<bool>,
-    /// The hostname of the agent. Defaults to the system hostname
-    /// if not specified in the config file.
+    /// The hostname of the agent. Defaults to the system hostname, then
+    /// `/etc/machine-id`, if not specified in the config file.
     #[clap(long)]
     pub hostname: Option<String>,
     /// The datacenter the agent is running in.
@@ -183,14 +174,12 @@ pub struct Config {
 
     /// etcd endpoints used for durable cluster state.
     #[clap(long, value_delimiter = ',')]
-    #[serde(default = "default_etcd_endpoints")]
-    #[allow(clippy::unnecessary_wraps)]
     pub etcd_endpoints: Option<Vec<String>>,
     /// Optional etcd username.
     #[clap(long)]
     pub etcd_username: Option<String>,
     /// Optional etcd password. Prefer the `ODOROBO_ETCD_PASSWORD` environment variable.
-    #[clap(long, env = "ODOROBO_ETCD_PASSWORD", hide_env_values = true)]
+    #[clap(long, env = "ODOROBO_ETCD_PASSWORD", hide_env_values = true, value_parser = parse_secret)]
     #[serde(default, skip_serializing)]
     pub etcd_password: Option<SecretString>,
     /// Enable TLS for etcd connections.
@@ -200,31 +189,18 @@ pub struct Config {
     /// CA certificate PEM file for etcd TLS.
     #[clap(long)]
     pub etcd_ca_file: Option<String>,
-    /// Per-request etcd timeout in milliseconds.
+    /// Client certificate PEM file for etcd mTLS. Requires `etcd_key_file`.
     #[clap(long)]
-    #[serde(default = "default_etcd_timeout_ms")]
-    #[allow(clippy::unnecessary_wraps)]
+    pub etcd_cert_file: Option<String>,
+    /// Client private key PEM file for etcd mTLS. Requires `etcd_cert_file`.
+    #[clap(long)]
+    pub etcd_key_file: Option<String>,
+    /// Per-request etcd timeout in milliseconds. Defaults to 5000.
+    #[clap(long)]
     pub etcd_timeout_ms: Option<u64>,
-    /// Number of connection attempts when creating the etcd client.
+    /// Number of attempts when first connecting to etcd. Defaults to 3.
     #[clap(long)]
-    #[serde(default = "default_etcd_retries")]
-    #[allow(clippy::unnecessary_wraps)]
-    pub etcd_retries: Option<u32>,
-}
-
-#[allow(clippy::unnecessary_wraps)]
-fn default_etcd_endpoints() -> Option<Vec<String>> {
-    Some(vec![default_etcd_endpoint()])
-}
-
-#[allow(clippy::unnecessary_wraps)]
-const fn default_etcd_timeout_ms() -> Option<u64> {
-    Some(5_000)
-}
-
-#[allow(clippy::unnecessary_wraps)]
-const fn default_etcd_retries() -> Option<u32> {
-    Some(3)
+    pub etcd_connect_attempts: Option<u32>,
 }
 
 impl Config {
@@ -248,9 +224,16 @@ impl Config {
         self.manager_enabled.unwrap_or(false)
     }
     #[must_use]
-    pub fn get_hostname(&self) -> &str {
-        static HOSTNAME: LazyLock<Option<String>> = LazyLock::new(System::host_name);
-        (self.hostname.as_deref()).unwrap_or_else(|| HOSTNAME.as_deref().unwrap_or("odorobo"))
+    pub fn get_hostname(&self) -> Option<&str> {
+        static FALLBACK: LazyLock<Option<String>> = LazyLock::new(|| {
+            System::host_name()
+                .filter(|hostname| !hostname.is_empty())
+                .or_else(read_machine_id)
+        });
+        self.hostname
+            .as_deref()
+            .filter(|hostname| !hostname.is_empty())
+            .or(FALLBACK.as_deref())
     }
     #[must_use]
     pub fn get_datacenter(&self) -> &str {
@@ -277,6 +260,75 @@ impl Config {
         self.etcd_endpoints
             .clone()
             .unwrap_or_else(|| vec![default_etcd_endpoint()])
+    }
+    #[must_use]
+    pub fn get_etcd_timeout(&self) -> Duration {
+        Duration::from_millis(self.etcd_timeout_ms.unwrap_or(5_000))
+    }
+    #[must_use]
+    pub fn get_etcd_connect_attempts(&self) -> u32 {
+        self.etcd_connect_attempts.unwrap_or(3)
+    }
+
+    pub fn etcd_settings(&self) -> Result<EtcdSettings> {
+        let endpoints = self.get_etcd_endpoints();
+        if endpoints.is_empty() {
+            return Err(eyre!("at least one etcd endpoint is required"));
+        }
+        let credentials = match (&self.etcd_username, &self.etcd_password) {
+            (Some(username), Some(password)) => Some(EtcdCredentials {
+                username: username.clone(),
+                password: password.clone(),
+            }),
+            (None, None) => None,
+            _ => {
+                return Err(eyre!(
+                    "etcd username and password must be configured together"
+                ));
+            }
+        };
+        let timeout = self.get_etcd_timeout();
+        if timeout.is_zero() {
+            return Err(eyre!("etcd timeout must be greater than zero"));
+        }
+        let connect_attempts = self.get_etcd_connect_attempts();
+        if connect_attempts == 0 {
+            return Err(eyre!("etcd connect attempts must be greater than zero"));
+        }
+        Ok(EtcdSettings {
+            endpoints,
+            credentials,
+            tls: self.etcd_tls_config()?,
+            timeout,
+            connect_attempts,
+        })
+    }
+
+    fn etcd_tls_config(&self) -> Result<Option<TlsConfig>> {
+        if !self.etcd_tls.unwrap_or(false) {
+            return Ok(None);
+        }
+        let ca_file = self
+            .etcd_ca_file
+            .clone()
+            .filter(|path| !path.is_empty())
+            .ok_or_else(|| eyre!("etcd_ca_file is required when etcd TLS is enabled"))?;
+        let client_identity = match (&self.etcd_cert_file, &self.etcd_key_file) {
+            (Some(cert_file), Some(key_file)) => Some(ClientIdentity {
+                cert_file: cert_file.clone(),
+                key_file: key_file.clone(),
+            }),
+            (None, None) => None,
+            _ => {
+                return Err(eyre!(
+                    "etcd_cert_file and etcd_key_file must be configured together"
+                ));
+            }
+        };
+        Ok(Some(TlsConfig {
+            ca_file,
+            client_identity,
+        }))
     }
 }
 
@@ -310,13 +362,77 @@ mod tests {
     #[test]
     fn etcd_password_is_redacted_and_not_serialized() {
         let config = Config {
-            etcd_password: Some("hunter2".parse().unwrap()),
+            etcd_password: Some(SecretString::from("hunter2")),
             ..Config::default()
         };
         assert!(!format!("{config:?}").contains("hunter2"));
         assert!(!serde_json::to_string(&config).unwrap().contains("hunter2"));
         let parsed: Config = serde_json::from_str(r#"{"etcd_password":"hunter2"}"#).unwrap();
-        assert_eq!(parsed.etcd_password.unwrap().expose(), "hunter2");
+        assert_eq!(
+            secrecy::ExposeSecret::expose_secret(&parsed.etcd_password.unwrap()),
+            "hunter2"
+        );
+    }
+
+    #[test]
+    fn etcd_settings_reject_half_configured_pairs() {
+        let username_only = Config {
+            etcd_username: Some("odorobo".to_owned()),
+            ..Config::default()
+        };
+        let error = username_only.etcd_settings().unwrap_err().to_string();
+        assert!(error.contains("username and password"), "{error}");
+
+        let cert_without_key = Config {
+            etcd_tls: Some(true),
+            etcd_ca_file: Some("/ca.pem".to_owned()),
+            etcd_cert_file: Some("/client.pem".to_owned()),
+            ..Config::default()
+        };
+        let error = cert_without_key.etcd_settings().unwrap_err().to_string();
+        assert!(
+            error.contains("etcd_cert_file and etcd_key_file"),
+            "{error}"
+        );
+
+        let no_attempts = Config {
+            etcd_connect_attempts: Some(0),
+            ..Config::default()
+        };
+        let error = no_attempts.etcd_settings().unwrap_err().to_string();
+        assert!(error.contains("connect attempts"), "{error}");
+    }
+
+    #[test]
+    fn etcd_settings_carry_the_mtls_identity_and_defaults() {
+        let config = Config {
+            etcd_tls: Some(true),
+            etcd_ca_file: Some("/ca.pem".to_owned()),
+            etcd_cert_file: Some("/client.pem".to_owned()),
+            etcd_key_file: Some("/client-key.pem".to_owned()),
+            ..Config::default()
+        };
+        let settings = config.etcd_settings().unwrap();
+        let identity = settings.tls.unwrap().client_identity.unwrap();
+        assert_eq!(identity.cert_file, "/client.pem");
+        assert_eq!(identity.key_file, "/client-key.pem");
+        assert_eq!(settings.timeout, Duration::from_millis(5_000));
+        assert_eq!(settings.connect_attempts, 3);
+    }
+
+    #[test]
+    fn configured_hostname_wins_unless_empty() {
+        let named = Config {
+            hostname: Some("node-a".to_owned()),
+            ..Config::default()
+        };
+        assert_eq!(named.get_hostname(), Some("node-a"));
+
+        let empty = Config {
+            hostname: Some(String::new()),
+            ..Config::default()
+        };
+        assert_ne!(empty.get_hostname(), Some(""));
     }
 
     #[test]

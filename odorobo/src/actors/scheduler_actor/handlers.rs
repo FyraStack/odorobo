@@ -5,6 +5,7 @@ use std::{future::Future, ops::ControlFlow, sync::Arc, time::Instant};
 use ahash::AHashMap;
 use kameo::prelude::*;
 use stable_eyre::{Report, eyre::eyre};
+use thiserror::Error;
 use tracing::{info, warn};
 
 use crate::actors::agent_actor::AgentActor;
@@ -28,10 +29,11 @@ use super::{CachedActorKind, CachedVMActor, SchedulerActor, VmLifecycle, VmPlace
 
 struct VmCreateConfirmed {
     vmid: Ulid,
+    generation: Option<Ulid>,
     actor_id: ActorId,
 }
 
-struct VmStopFinalized {
+struct VmIntentRemoved {
     placement: PlacementRecord,
 }
 
@@ -41,6 +43,17 @@ enum StopTarget {
         expected: PlacementRecord,
         owner: RemoteActorRef<AgentActor>,
     },
+    OwnerGone {
+        expected: PlacementRecord,
+    },
+}
+
+#[derive(Debug, Error)]
+enum OwnerLookupError {
+    #[error("VM owner {0} is unavailable; durable state was retained")]
+    Unavailable(String),
+    #[error("VM owner hostname {0} is ambiguous")]
+    Ambiguous(String),
 }
 
 impl SchedulerActor {
@@ -88,14 +101,17 @@ impl SchedulerActor {
                 self.durable_placements
                     .insert(vmid, state.placement.clone());
             }
-            None => {
-                self.durable_placements.remove(&vmid);
-            }
+            None => self.remove_vm_intent(vmid),
         }
         Ok(state)
     }
 
-    async fn begin_stop(&mut self, vmid: Ulid, intent: StopIntent) -> Result<StopTarget, Report> {
+    async fn begin_stop(
+        &mut self,
+        vmid: Ulid,
+        intent: StopIntent,
+        force: bool,
+    ) -> Result<StopTarget, Report> {
         let expected = match self.state_store.begin_vm_stop(vmid, intent).await {
             Ok(expected) => expected,
             // an earlier stop may have finished and just lost its reply
@@ -108,11 +124,17 @@ impl SchedulerActor {
             }
         };
         self.durable_placements.insert(vmid, expected.clone());
-        let owner = self.owner_agent(&expected.node)?;
-        Ok(StopTarget::Owner { expected, owner })
+        match self.owner_agent(&expected.node) {
+            Ok(owner) => Ok(StopTarget::Owner { expected, owner }),
+            Err(OwnerLookupError::Unavailable(node)) if force => {
+                warn!(%vmid, %node, "Force-finalizing stop without its owner agent");
+                Ok(StopTarget::OwnerGone { expected })
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 
-    fn owner_agent(&self, node: &str) -> Result<RemoteActorRef<AgentActor>, Report> {
+    fn owner_agent(&self, node: &str) -> Result<RemoteActorRef<AgentActor>, OwnerLookupError> {
         let mut owners = self
             .agent_data_cache
             .values()
@@ -120,9 +142,9 @@ impl SchedulerActor {
             .map(|agent| agent.actor_ref.clone());
         let owner = owners
             .next()
-            .ok_or_else(|| eyre!("VM owner {node} is unavailable; durable state was retained"))?;
+            .ok_or_else(|| OwnerLookupError::Unavailable(node.to_owned()))?;
         if owners.next().is_some() {
-            return Err(eyre!("VM owner hostname {node} is ambiguous"));
+            return Err(OwnerLookupError::Ambiguous(node.to_owned()));
         }
         Ok(owner)
     }
@@ -196,32 +218,69 @@ impl Message<CreateVM> for SchedulerActor {
     async fn handle(&mut self, msg: CreateVM, ctx: &mut Context<Self, Self::Reply>) -> Self::Reply {
         match self.prepare_create(&msg).await {
             Ok((request, target_agent)) => {
+                let store = Arc::clone(&self.state_store);
                 let scheduler = ctx.actor_ref().clone();
                 // a VM boot can take a while, so wait for it off the message loop
                 ctx.spawn(async move {
-                    let vmid = request.vmid;
-                    let reply =
-                        tokio::time::timeout(VM_CREATE_REQUEST_TIMEOUT, target_agent.ask(&request))
-                            .await
-                            .map_err(|_| {
-                                eyre!("timed out creating VM {vmid}; durable intent retained")
-                            })??;
-                    if let Some(error) = &reply.error {
-                        return Err(eyre!("agent rejected VM create: {error}"));
-                    }
-                    let actor_id_bytes = reply.actor_id.as_deref().ok_or_else(|| {
-                        eyre!("agent did not confirm VM {vmid}; durable intent retained")
-                    })?;
-                    let actor_id = ActorId::from_bytes(actor_id_bytes)
-                        .map_err(|error| eyre!("agent returned an invalid VM actor ID: {error}"))?;
-                    if let Err(error) = scheduler.tell(VmCreateConfirmed { vmid, actor_id }).await {
-                        warn!(%vmid, ?error, "Unable to record confirmed VM actor");
-                    }
-                    Ok(reply)
+                    dispatch_create(&store, &scheduler, &target_agent, request).await
                 })
             }
             Err(error) => ctx.reply(Err(error)),
         }
+    }
+}
+
+async fn dispatch_create(
+    store: &StateStore,
+    scheduler: &ActorRef<SchedulerActor>,
+    target_agent: &RemoteActorRef<AgentActor>,
+    request: CreateVM,
+) -> Result<CreateVMReply, Report> {
+    let vmid = request.vmid;
+    let placement = request
+        .placement
+        .clone()
+        .ok_or_else(|| eyre!("create for VM {vmid} has no durable placement"))?;
+    let Ok(reply) =
+        tokio::time::timeout(VM_CREATE_REQUEST_TIMEOUT, target_agent.ask(&request)).await
+    else {
+        return Err(eyre!(
+            "timed out creating VM {vmid}; durable intent retained"
+        ));
+    };
+    let reply = reply?;
+    if let Some(error) = &reply.error {
+        if error.runtime_absent {
+            discard_failed_create(store, scheduler, placement).await;
+        }
+        return Err(eyre!("agent rejected VM create: {}", error.message));
+    }
+    let actor_id = reply
+        .actor_id
+        .ok_or_else(|| eyre!("agent did not confirm VM {vmid}; durable intent retained"))?;
+    let confirmed = VmCreateConfirmed {
+        vmid,
+        generation: placement.generation,
+        actor_id,
+    };
+    if let Err(error) = scheduler.tell(confirmed).await {
+        warn!(%vmid, ?error, "Unable to record confirmed VM actor");
+    }
+    Ok(reply)
+}
+
+async fn discard_failed_create(
+    store: &StateStore,
+    scheduler: &ActorRef<SchedulerActor>,
+    placement: PlacementRecord,
+) {
+    let vmid = placement.vmid;
+    if let Err(error) = store.discard_failed_create(&placement).await {
+        warn!(%vmid, %error, "Unable to discard durable state for a failed create");
+        return;
+    }
+    if let Err(error) = scheduler.tell(VmIntentRemoved { placement }).await {
+        warn!(%vmid, ?error, "Unable to clear failed create from scheduler cache");
     }
 }
 
@@ -320,8 +379,12 @@ impl Message<VmCreateConfirmed> for SchedulerActor {
     type Reply = ();
 
     async fn handle(&mut self, msg: VmCreateConfirmed, _ctx: &mut Context<Self, Self::Reply>) {
-        // a stop of the same VM may have landed before this confirmation
-        if self.durable_placements.contains_key(&msg.vmid) {
+        // the VM may have been stopped or recreated before this confirmation landed
+        if self
+            .durable_placements
+            .get(&msg.vmid)
+            .is_some_and(|current| current.generation == msg.generation)
+        {
             self.vm_actorid_ulid_map.insert(msg.actor_id, msg.vmid);
         }
     }
@@ -376,8 +439,19 @@ impl Message<DeleteVM> for SchedulerActor {
         mut msg: DeleteVM,
         ctx: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
-        let (expected, owner) = match self.begin_stop(msg.vmid, StopIntent::Delete).await {
+        let (expected, owner) = match self
+            .begin_stop(msg.vmid, StopIntent::Delete, msg.force)
+            .await
+        {
             Ok(StopTarget::Owner { expected, owner }) => (expected, owner),
+            Ok(StopTarget::OwnerGone { expected }) => {
+                let store = Arc::clone(&self.state_store);
+                let scheduler = ctx.actor_ref().clone();
+                return ctx.spawn(async move {
+                    finalize_stop(&store, &scheduler, expected).await?;
+                    Ok(DeleteVMReply { error: None })
+                });
+            }
             Ok(StopTarget::AlreadyFinalized) => {
                 return ctx.reply(Ok(DeleteVMReply { error: None }));
             }
@@ -402,8 +476,16 @@ impl Message<ShutdownVM> for SchedulerActor {
         mut msg: ShutdownVM,
         ctx: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
-        let (expected, owner) = match self.begin_stop(msg.vmid, StopIntent::Shutdown).await {
+        let (expected, owner) = match self.begin_stop(msg.vmid, StopIntent::Shutdown, false).await {
             Ok(StopTarget::Owner { expected, owner }) => (expected, owner),
+            Ok(StopTarget::OwnerGone { expected }) => {
+                let store = Arc::clone(&self.state_store);
+                let scheduler = ctx.actor_ref().clone();
+                return ctx.spawn(async move {
+                    finalize_stop(&store, &scheduler, expected).await?;
+                    Ok(ShutdownVMReply { error: None })
+                });
+            }
             Ok(StopTarget::AlreadyFinalized) => {
                 return ctx.reply(Ok(ShutdownVMReply { error: None }));
             }
@@ -439,12 +521,21 @@ where
             "VM {vmid} teardown unconfirmed: {error}; stop marker retained"
         ));
     }
+    finalize_stop(store, scheduler, expected).await
+}
+
+async fn finalize_stop(
+    store: &StateStore,
+    scheduler: &ActorRef<SchedulerActor>,
+    expected: PlacementRecord,
+) -> Result<(), Report> {
+    let vmid = expected.vmid;
     store
         .complete_vm_stop(&expected)
         .await
         .map_err(|error| eyre!("unable to finalize stop of VM {vmid}: {error}"))?;
     if let Err(error) = scheduler
-        .tell(VmStopFinalized {
+        .tell(VmIntentRemoved {
             placement: expected,
         })
         .await
@@ -454,10 +545,10 @@ where
     Ok(())
 }
 
-impl Message<VmStopFinalized> for SchedulerActor {
+impl Message<VmIntentRemoved> for SchedulerActor {
     type Reply = ();
 
-    async fn handle(&mut self, msg: VmStopFinalized, _ctx: &mut Context<Self, Self::Reply>) {
+    async fn handle(&mut self, msg: VmIntentRemoved, _ctx: &mut Context<Self, Self::Reply>) {
         let vmid = msg.placement.vmid;
         // the VM ID may have been created again since this stop finished,
         // so leave that one alone

@@ -34,9 +34,28 @@ pub struct CreateVM {
 #[derive(Serialize, Deserialize, Reply, Debug)]
 pub struct CreateVMReply {
     pub config: Option<VmManifest>,
-    /// Serialized ID of the VM actor created by the agent.
-    pub actor_id: Option<Vec<u8>>,
-    pub error: Option<String>,
+    pub actor_id: Option<ActorId>,
+    pub error: Option<CreateVMError>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct CreateVMError {
+    pub message: String,
+    pub runtime_absent: bool,
+}
+
+impl CreateVMReply {
+    #[must_use]
+    pub fn rejected<M: Into<String>>(message: M, runtime_absent: bool) -> Self {
+        Self {
+            config: None,
+            actor_id: None,
+            error: Some(CreateVMError {
+                message: message.into(),
+                runtime_absent,
+            }),
+        }
+    }
 }
 
 /// Message to delete a VM's config from the agent, shutting it down
@@ -80,6 +99,10 @@ pub struct DeleteVM {
     pub vmid: Ulid,
     #[serde(default)]
     pub placement: Option<PlacementRecord>,
+    // finalize even if the owner agent is gone. the operator is vouching that
+    // the node is dead, bc a partitioned node could keep running the VM.
+    #[serde(default)]
+    pub force: bool,
 }
 
 #[derive(Serialize, Deserialize, Reply, Debug, Clone)]

@@ -592,17 +592,24 @@ impl VMInstance {
     }
 
     pub async fn teardown_orphan(id: &str) -> Result<()> {
-        let runtime_dir = Self::runtime_dir_for(id);
         // spawn claims the dir exclusively and only a finished cleanup removes
         // it, so no dir means there's nothing left to tear down
+        match Self::from_runtime_dir(id)? {
+            Some(mut instance) => instance.destroy().await,
+            None => Ok(()),
+        }
+    }
+
+    fn from_runtime_dir(id: &str) -> Result<Option<Self>> {
+        let runtime_dir = Self::runtime_dir_for(id);
         if !runtime_dir.exists() {
-            return Ok(());
+            return Ok(None);
         }
         let mut instance = Self::new(id, runtime_dir.join(SOCKET_FILE_NAME), None, None);
         if instance.config_path().exists() {
             instance.vm_config = Some(instance.load_config()?);
         }
-        instance.destroy().await
+        Ok(Some(instance))
     }
 
     /// Purge the runtime data for this VM instance.
@@ -681,8 +688,6 @@ impl VMInstance {
     /// Dry-apply a VM config without actually setting it in Cloud Hypervisor,
     /// allowing for live migration of the VM.
     pub async fn prep_config(&mut self, config: models::VmConfig) -> Result<()> {
-        self.vm_config = Some(config.clone());
-
         info!(vm_id = self.vm_id(), "Preparing VM config for migration");
         // simply "transform" the config here without actually setting it in CH, the migrator will do that for us
 
@@ -695,6 +700,7 @@ impl VMInstance {
             ))?;
 
         self.save_config(&transformed_config)?;
+        self.vm_config = Some(transformed_config);
         self.hook_manager.before_boot(self.vm_id(), &config).await?;
 
         Ok(())
