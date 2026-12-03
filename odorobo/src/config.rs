@@ -8,7 +8,6 @@ use tracing::{info, warn};
 
 const CONFIG_PATH: &str = "config.json";
 
-/// A secret value that is redacted from `Debug` output and never serialized.
 #[derive(Clone, PartialEq, Eq, Deserialize)]
 #[serde(transparent)]
 pub struct SecretString(String);

@@ -379,7 +379,7 @@ impl Message<AgentUpdaterStopped> for SchedulerActor {
     }
 }
 
-/// Expires observation placeholders; it never assigns or recreates durable VMs.
+/// Performs periodic pending-placement expiry and refreshes resource accounting.
 impl Message<ReconcileVmPlacements> for SchedulerActor {
     type Reply = ();
 

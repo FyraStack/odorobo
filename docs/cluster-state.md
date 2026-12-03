@@ -10,14 +10,6 @@ unsupported versions instead of interpreting them as a known schema.
 - `/odorobo/v1/placement/<vmid>` — owning agent hostname, create generation, and
   lifecycle (`active`, `stopping`, or `deleting`). Older version-1 records
   default to active with no generation.
-- `/odorobo/v1/node-state/<node>` stores a version-1 `NodeStateRecord` payload:
-  `{"node":"node-a","metadata":{"labels":{},"annotations":{}}}`. The node
-  field matches the key suffix; metadata uses the shared labels/annotations shape.
-- `/odorobo/v1/operations/<operation_id>` stores a version-1 `OperationRecord`
-  payload with `operation_id` (ULID), opaque `kind` and `target` strings, and a
-  `state` of `pending`, `running`, `succeeded`, or `failed`. These are serde
-  payload contracts only: no operation processing, state transitions, or
-  runtime orchestration is implemented.
 
 Configuration is available through CLI, environment, or `config.json`:
 

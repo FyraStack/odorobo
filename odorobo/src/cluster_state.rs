@@ -1,9 +1,3 @@
-//! Durable desired cluster state.
-//!
-//! Keys are versioned and namespaced as `/odorobo/v1/{kind}/{id}`. Values are
-//! JSON records with a `version` field so readers can reject unknown versions
-//! rather than silently misinterpreting state.
-
 use std::{collections::BTreeMap, fmt::Display, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
@@ -16,14 +10,10 @@ use thiserror::Error;
 use tokio::sync::RwLock;
 use ulid::Ulid;
 
-pub const KEY_PREFIX: &str = "/odorobo/v1";
 pub const VM_MANIFESTS_PREFIX: &str = "/odorobo/v1/vm-manifests";
 pub const PLACEMENT_PREFIX: &str = "/odorobo/v1/placement";
-pub const NODE_STATE_PREFIX: &str = "/odorobo/v1/node-state";
-pub const OPERATIONS_PREFIX: &str = "/odorobo/v1/operations";
 pub const RECORD_VERSION: u16 = 1;
 
-/// Lifecycle of an explicitly managed VM placement.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PlacementLifecycle {
@@ -33,51 +23,15 @@ pub enum PlacementLifecycle {
     Deleting,
 }
 
-/// The agent hostname selected to run a VM manifest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlacementRecord {
     pub vmid: Ulid,
     pub node: String,
-    /// Fences delayed requests from a later incarnation; absent on legacy records.
+    // fences late requests meant for an older incarnation of the same VM ID
     #[serde(default)]
     pub generation: Option<Ulid>,
-    /// Older version-1 records are active unless explicitly marked otherwise.
     #[serde(default)]
     pub lifecycle: PlacementLifecycle,
-}
-
-/// Version-1 payload for `/odorobo/v1/node-state/<node>` records.
-/// The enclosing store record supplies the version wrapper.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct NodeStateRecord {
-    /// Stable node identifier, matching the key suffix.
-    pub node: String,
-    /// User-visible labels and annotations associated with the node.
-    #[serde(default)]
-    pub metadata: crate::types::ObjectMetadata,
-}
-
-/// Status of a version-1 operation record; this is descriptive state only.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OperationState {
-    Pending,
-    Running,
-    Succeeded,
-    Failed,
-}
-
-/// Version-1 payload for `/odorobo/v1/operations/<operation_id>` records.
-/// Operation processing and state transitions are intentionally unspecified.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OperationRecord {
-    /// Stable operation identifier, matching the key suffix.
-    pub operation_id: Ulid,
-    /// Opaque operation kind understood by a future operation processor.
-    pub kind: String,
-    /// Opaque target identifier (for example, a VM ID).
-    pub target: String,
-    pub state: OperationState,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,16 +73,12 @@ pub enum StateError {
     Serialization(#[from] serde_json::Error),
 }
 
-/// A VM record pair that could not be decoded. It is reported, not loaded,
-/// so one damaged VM does not make every other VM unmanageable.
 #[derive(Debug)]
 pub struct InvalidVmState {
-    /// Key suffix identifying the VM (normally its ULID).
     pub id: String,
     pub error: StateError,
 }
 
-/// Paired VM state read from one store snapshot.
 #[derive(Debug)]
 pub struct VmStateSnapshot<T> {
     pub states: Vec<VmState<T>>,
@@ -164,14 +114,12 @@ fn backend_error(error: impl Display) -> StateError {
     StateError::Backend(error.to_string())
 }
 
-/// Raw bytes of one VM's manifest and placement records, read atomically.
 #[derive(Debug, Default)]
 struct RawVmPair {
     manifest: Option<Vec<u8>>,
     placement: Option<Vec<u8>>,
 }
 
-/// Decodes one VM's records; both absent is `None`, a lone record is incomplete.
 fn decode_pair<T: DeserializeOwned>(
     vmid: Ulid,
     raw: &RawVmPair,
@@ -222,11 +170,8 @@ fn pair_vm_state<T: DeserializeOwned>(entries: Vec<(String, Vec<u8>)>) -> VmStat
     snapshot
 }
 
-/// Outcome of validating a stop request against the current records.
 enum StopPlan {
-    /// The requested marker is already durable.
     AlreadyMarked(PlacementRecord),
-    /// Write `encoded` (the marked placement) if the records are unchanged.
     Mark {
         placement: PlacementRecord,
         encoded: Vec<u8>,
@@ -241,8 +186,8 @@ fn plan_stop(vmid: Ulid, intent: StopIntent, raw: &RawVmPair) -> Result<StopPlan
     if placement.lifecycle == intent.lifecycle() {
         return Ok(StopPlan::AlreadyMarked(placement));
     }
-    // shutdown and delete finalize the same way, so a delete may take over a
-    // stuck shutdown. a delete is never downgraded back to a shutdown though
+    // shutdown and delete finalize the same way, so a delete can take over a
+    // stuck shutdown. a delete never gets downgraded back to a shutdown though.
     let escalates_stop =
         placement.lifecycle == PlacementLifecycle::Stopping && intent == StopIntent::Delete;
     if placement.lifecycle != PlacementLifecycle::Active && !escalates_stop {
@@ -253,9 +198,10 @@ fn plan_stop(vmid: Ulid, intent: StopIntent, raw: &RawVmPair) -> Result<StopPlan
     Ok(StopPlan::Mark { placement, encoded })
 }
 
-/// Returns `true` when the exact expected pair is present and may be deleted,
-/// or `false` when a prior finalization already removed both records.
-fn plan_complete(expected: &PlacementRecord, raw: &RawVmPair) -> Result<bool, StateError> {
+fn pair_awaits_finalization(
+    expected: &PlacementRecord,
+    raw: &RawVmPair,
+) -> Result<bool, StateError> {
     match decode_pair::<serde_json::Value>(expected.vmid, raw)? {
         None => Ok(false),
         Some(state) if state.placement == *expected => Ok(true),
@@ -288,8 +234,6 @@ pub fn key<T: Display + ?Sized>(prefix: &str, id: &T) -> String {
 
 #[derive(Clone)]
 pub struct EtcdStateStore {
-    /// Boxed behind an `Arc` to keep `StateStore` small; each call clones the
-    /// cheap underlying handle because etcd-client methods take `&mut self`.
     client: Arc<Client>,
 }
 
@@ -345,7 +289,7 @@ impl EtcdStateStore {
         Client::clone(&self.client)
     }
 
-    /// Runs read-only gets in one transaction so all results share a revision.
+    // one txn so every read sees the same revision
     async fn snapshot(
         &self,
         reads: Vec<(String, Option<GetOptions>)>,
@@ -479,7 +423,7 @@ impl EtcdStateStore {
         if response.succeeded() {
             return Ok(placement);
         }
-        // Lost the race: accept only a concurrent request that set the same marker.
+        // lost the race, which is only fine if the winner set the same marker
         match plan_stop(vmid, intent, &self.read_vm_pair(vmid).await?)? {
             StopPlan::AlreadyMarked(current) => Ok(current),
             StopPlan::Mark { .. } => Err(StateError::Conflict),
@@ -490,7 +434,7 @@ impl EtcdStateStore {
         let manifest_key = key(VM_MANIFESTS_PREFIX, &expected.vmid);
         let placement_key = key(PLACEMENT_PREFIX, &expected.vmid);
         let raw = self.read_vm_pair(expected.vmid).await?;
-        if !plan_complete(expected, &raw)? {
+        if !pair_awaits_finalization(expected, &raw)? {
             return Ok(());
         }
         let (Some(manifest), Some(placement)) = (raw.manifest, raw.placement) else {
@@ -539,9 +483,6 @@ impl StateStore {
         ))
     }
 
-    /// Reads all manifests and placements from one etcd revision (or one memory
-    /// read lock). Orphaned or undecodable pairs are reported in
-    /// [`VmStateSnapshot::invalid`] rather than failing the whole read.
     pub async fn list_vm_state<T: DeserializeOwned + Send>(
         &self,
     ) -> Result<VmStateSnapshot<T>, StateError> {
@@ -552,7 +493,6 @@ impl StateStore {
         Ok(pair_vm_state(entries))
     }
 
-    /// Reads only this VM's two records, atomically.
     pub async fn get_vm_state<T: DeserializeOwned + Send>(
         &self,
         vmid: Ulid,
@@ -564,8 +504,6 @@ impl StateStore {
         decode_pair(vmid, &raw)
     }
 
-    /// Atomically creates desired state; an identical active pair is an
-    /// idempotent retry, while conflicts and incomplete pairs are rejected.
     pub async fn create_vm_state<T: Serialize + DeserializeOwned + PartialEq + Send + Sync>(
         &self,
         vmid: Ulid,
@@ -623,7 +561,6 @@ impl StateStore {
         result
     }
 
-    /// Persists the stop marker before runtime teardown is requested.
     pub async fn begin_vm_stop(
         &self,
         vmid: Ulid,
@@ -647,8 +584,6 @@ impl StateStore {
         }
     }
 
-    /// Deletes both records only if the exact marked placement is still current.
-    /// Finalizing an already-absent pair succeeds; an incomplete pair is retained.
     pub async fn complete_vm_stop(&self, expected: &PlacementRecord) -> Result<(), StateError> {
         if expected.lifecycle == PlacementLifecycle::Active {
             return Err(StateError::Conflict);
@@ -658,7 +593,7 @@ impl StateStore {
             Self::Memory(store) => {
                 let mut values = store.values.write().await;
                 let raw = MemoryStateStore::pair_from(&values, expected.vmid);
-                if plan_complete(expected, &raw)? {
+                if pair_awaits_finalization(expected, &raw)? {
                     values.remove(&key(PLACEMENT_PREFIX, &expected.vmid));
                     values.remove(&key(VM_MANIFESTS_PREFIX, &expected.vmid));
                 }
@@ -860,15 +795,14 @@ impl ClusterStateStore for MemoryStateStore {
 #[cfg(test)]
 mod tests {
     use super::{
-        ClusterStateStore, MemoryStateStore, NODE_STATE_PREFIX, NodeStateRecord, OPERATIONS_PREFIX,
-        OperationRecord, OperationState, PLACEMENT_PREFIX, PlacementLifecycle, PlacementRecord,
+        ClusterStateStore, MemoryStateStore, PLACEMENT_PREFIX, PlacementLifecycle, PlacementRecord,
         StateError, StateStore, StopIntent, VM_MANIFESTS_PREFIX, key,
     };
-    use std::{collections::BTreeMap, time::Duration};
+    use std::time::Duration;
     use ulid::Ulid;
 
-    /// Set to a comma-separated endpoint list (for example `http://127.0.0.1:2379`)
-    /// to run the paired-state scenarios against a real etcd as well as memory.
+    // set to comma-separated endpoints (like http://127.0.0.1:2379) to also
+    // run the scenarios against a real etcd
     const ETCD_TEST_ENDPOINTS: &str = "ODOROBO_TEST_ETCD_ENDPOINTS";
 
     fn memory_store() -> StateStore {
@@ -888,8 +822,7 @@ mod tests {
         )
     }
 
-    /// Runs a scenario against memory and, when configured, etcd. Scenarios use
-    /// fresh VM IDs and clean up after themselves so a shared etcd is safe.
+    // scenarios use fresh VM IDs and clean up after themselves, so a shared etcd is fine
     macro_rules! store_scenario {
         ($name:ident, $scenario:ident) => {
             mod $name {
@@ -988,7 +921,7 @@ mod tests {
             store.get_vm_state::<serde_json::Value>(orphan).await,
             Err(StateError::Incomplete)
         ));
-        // Operations on other VMs are unaffected by the orphan.
+        // the orphan shouldn't break anything for other VMs
         store
             .begin_vm_stop(healthy, StopIntent::Delete)
             .await
@@ -1234,44 +1167,6 @@ mod tests {
                 .len(),
             1
         );
-    }
-
-    #[tokio::test]
-    async fn reserved_v1_node_and_operation_payloads_roundtrip_in_memory() {
-        let store = memory_store();
-        let node = NodeStateRecord {
-            node: "node-a".to_owned(),
-            metadata: crate::types::ObjectMetadata {
-                labels: BTreeMap::from([("zone".to_owned(), "west".to_owned())]),
-                annotations: BTreeMap::from([("owner".to_owned(), "platform".to_owned())]),
-            },
-        };
-        let operation = OperationRecord {
-            operation_id: Ulid::generate(),
-            kind: "vm.delete".to_owned(),
-            target: "vm-123".to_owned(),
-            state: OperationState::Running,
-        };
-        let node_key = key(NODE_STATE_PREFIX, "node-a");
-        let operation_key = key(OPERATIONS_PREFIX, &operation.operation_id);
-        store.put(&node_key, &node).await.unwrap();
-        store.put(&operation_key, &operation).await.unwrap();
-
-        let decoded_node = store
-            .get::<NodeStateRecord>(&node_key)
-            .await
-            .unwrap()
-            .unwrap();
-        let decoded_operation = store
-            .get::<OperationRecord>(&operation_key)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(decoded_node.node, node.node);
-        assert_eq!(decoded_node.metadata.labels, node.metadata.labels);
-        assert_eq!(decoded_node.metadata.annotations, node.metadata.annotations);
-        assert_eq!(decoded_operation, operation);
-        drop(store);
     }
 
     #[test]

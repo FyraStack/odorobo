@@ -113,12 +113,6 @@ impl AgentActor {
         Some(removed)
     }
 
-    /// Tears down a VM whose durable stop marker matches `placement`.
-    ///
-    /// A cached VM actor is asked to tear down via `ask`, which returns the
-    /// actor's reported error. Without a live cached actor, any runtime left on
-    /// disk (by a previous agent process, a failed start, or a timed-out
-    /// teardown) is cleaned up; an absent runtime directory confirms teardown.
     async fn teardown_vm<F, Fut>(
         &mut self,
         placement: &PlacementRecord,
@@ -144,7 +138,7 @@ impl AgentActor {
             return result;
         }
 
-        // A dead cached actor is removed by on_link_died; do it eagerly here.
+        // on_link_died drops dead actors too, but it might not have run yet
         self.remove_vm(vmid);
         tokio::time::timeout(
             VM_STOP_TIMEOUT,
@@ -155,13 +149,12 @@ impl AgentActor {
         .map_err(|error| format!("uncached VM runtime teardown is unconfirmed: {error:#}"))
     }
 
-    /// Registering with Kademlia can wait indefinitely when no peers are
-    /// available. Keep it outside the agent's serial message handler so local
-    /// VM creation and status polling continue in single-node deployments.
+    // Kademlia registration can hang forever with no peers around, so it runs
+    // off the agent's mailbox to keep single-node setups working
     fn register_vm_actor(actor_ref: ActorRef<VMActor>, vmid: Ulid) {
         tokio::spawn(async move {
             for name in [vm_actor_id(vmid), VM.to_owned()] {
-                // A VM deleted before registration ran must not be advertised.
+                // don't advertise a VM that got deleted before we got here
                 if !actor_ref.is_alive() {
                     return;
                 }
@@ -199,17 +192,14 @@ impl Actor for AgentActor {
         network_actor.register(NETWORK).await?;
 
         let sys = System::new_all();
-        // Durable intent is not evidence that this process owns a live runtime.
-        // Explicit creates attach actors after validating the exact active pair.
-        let vms = AHashMap::new();
-        let (used_vcpus, used_memory_bytes) = (0, 0);
+
         Ok(Self {
             vcpus: u32::try_from(sys.cpus().len()).unwrap_or(u32::MAX),
             memory: ByteSize::b(sys.total_memory()),
             config,
-            vms,
-            used_vcpus,
-            used_memory_bytes,
+            vms: AHashMap::new(),
+            used_vcpus: 0,
+            used_memory_bytes: 0,
             membership_revision: 0,
             status_history: StatusChangeHistory::new(),
             metadata: ObjectMetadata::default(),

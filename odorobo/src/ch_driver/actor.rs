@@ -224,7 +224,7 @@ impl Actor for VMActor {
                 .attach_socket(vminstance.console_socket_path())
                 .await
         {
-            // Release the runtime this start claimed so a create retry can succeed.
+            // give back the runtime dir this start claimed so a create retry can work
             if let Err(destroy_error) = vminstance.destroy().await {
                 error!(%vmid, ?destroy_error, "Failed to tear down VM after console attach failure");
             }
@@ -278,8 +278,8 @@ const VMM_EXIT_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 struct CheckVmmProcess;
 
 impl VMActor {
-    // weak ref so the watcher never keeps a stopped actor alive. it polls through
-    // the mailbox bc the child handle lives in VMInstance and destroy() needs it
+    // weak ref so the watcher never keeps a stopped actor alive. it goes through
+    // the mailbox bc VMInstance owns the child handle and destroy() still needs it.
     fn watch_vmm_process(actor_ref: WeakActorRef<Self>) {
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(VMM_EXIT_CHECK_INTERVAL);

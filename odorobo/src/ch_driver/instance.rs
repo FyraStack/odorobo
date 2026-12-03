@@ -333,7 +333,8 @@ impl VMInstance {
         &self.ch_socket_path
     }
 
-    // `create_dir` is intentional: exclusive creation prevents taking over a live/stale VM.
+    // create_dir on purpose, it fails if the dir already exists so we never
+    // take over a live or stale VM
     #[allow(clippy::create_dir)]
     fn claim_runtime_dir(runtime_dir: &Path) -> Result<()> {
         fs::create_dir_all(runtime_dir.parent().unwrap())?;
@@ -345,9 +346,6 @@ impl VMInstance {
         })
     }
 
-    /// Undoes a failed spawn. This instance claimed the runtime directory, so
-    /// removing it (after releasing any transformed resources) is safe and lets
-    /// a later create retry instead of tripping the takeover guard.
     async fn cleanup_failed_start(&mut self) {
         if let Some(mut child) = self.child_process.take() {
             _ = child.start_kill();
@@ -475,10 +473,6 @@ impl VMInstance {
     }
 
     /// Gracefully shutdown the VM and VMM, then clean up runtime state.
-    ///
-    /// If the VMM API is unreachable, cleanup proceeds only once the VMM is
-    /// confirmed gone: our child process has exited (or was killed and reaped),
-    /// or, without a child handle, nothing is listening on the API socket.
     pub async fn destroy(&mut self) -> Result<()> {
         info!(
             vm_id = self.vm_id(),
@@ -535,8 +529,6 @@ impl VMInstance {
         Ok(())
     }
 
-    /// Waits for our VMM child to exit after a confirmed shutdown, killing it if
-    /// it lingers.
     async fn reap_child(&mut self) -> Result<()> {
         if let Some(child) = self.child_process.as_mut() {
             match tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await {
@@ -557,13 +549,15 @@ impl VMInstance {
         Ok(())
     }
 
-    /// Proves the VMM is not running when its API cannot be reached.
-    ///
-    /// With a child handle, an exited child is proof; a live but unresponsive
-    /// child is ours, so it is killed and reaped. Without one (an orphan left
-    /// by an earlier agent process), a refused or missing API socket is proof,
-    /// while a socket that still accepts connections is not.
     async fn confirm_vmm_gone(&mut self) -> Result<()> {
+        if self.child_process.is_some() {
+            self.kill_unresponsive_child().await
+        } else {
+            self.ensure_orphan_socket_is_dead()
+        }
+    }
+
+    async fn kill_unresponsive_child(&mut self) -> Result<()> {
         if let Some(child) = self.child_process.as_mut() {
             if child.try_wait()?.is_none() {
                 info!(vm_id = %self.id, "VMM API is unresponsive; killing VMM process");
@@ -573,8 +567,14 @@ impl VMInstance {
                 .await
                 .map_err(|_| eyre!("VMM process did not exit after termination"))??;
             self.child_process.take();
-            return Ok(());
         }
+        Ok(())
+    }
+
+    // no child means an earlier agent process spawned this VMM. a socket that
+    // still accepts connections could be a live VM, so only a refused or
+    // missing socket counts as gone.
+    fn ensure_orphan_socket_is_dead(&self) -> Result<()> {
         match std::os::unix::net::UnixStream::connect(&self.ch_socket_path) {
             Err(error)
                 if matches!(
@@ -591,14 +591,10 @@ impl VMInstance {
         }
     }
 
-    /// Tears down a VM runtime this process does not hold an instance for, such
-    /// as one left by a previous agent process or a timed-out teardown.
-    ///
-    /// An absent runtime directory is confirmation: spawn claims it exclusively
-    /// and only a completed cleanup removes it. Otherwise the VMM is destroyed
-    /// through its API, or cleaned up if it is confirmed gone.
     pub async fn teardown_orphan(id: &str) -> Result<()> {
         let runtime_dir = Self::runtime_dir_for(id);
+        // spawn claims the dir exclusively and only a finished cleanup removes
+        // it, so no dir means there's nothing left to tear down
         if !runtime_dir.exists() {
             return Ok(());
         }
@@ -661,8 +657,8 @@ impl VMInstance {
             ))?;
 
         self.vm_config = Some(transformed_config.clone());
-        // Persist what teardown needs to release, so a runtime orphaned by an
-        // agent restart can still be cleaned up.
+        // saved so teardown can still release resources if the agent restarts
+        // and loses this instance
         self.save_config(&transformed_config)?;
 
         trace!(vm_id = self.vm_id(), "Creating VM via CH API");
@@ -768,6 +764,11 @@ mod tests {
         fs::remove_dir_all(runtime_dir).expect("remove fixture");
     }
 
+    // a forked child holds every open fd until it execs, which can keep a
+    // dropped listener accepting connections. so the stale-socket test and the
+    // tests that spawn processes can't run at the same time.
+    static FORK_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     fn scratch_dir() -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("odorobo-vmm-{}", ulid::Ulid::generate()));
         fs::create_dir_all(&dir).expect("create scratch dir");
@@ -780,6 +781,7 @@ mod tests {
 
     #[tokio::test]
     async fn missing_or_refused_socket_confirms_an_orphaned_vmm_is_gone() {
+        let _fork_guard = FORK_LOCK.lock().await;
         let dir = scratch_dir();
         let socket = dir.join("ch.sock");
         instance(socket.clone(), None)
@@ -787,7 +789,7 @@ mod tests {
             .await
             .unwrap();
 
-        // A stale socket file with no listener refuses connections.
+        // a stale socket file with no listener refuses connections
         drop(std::os::unix::net::UnixListener::bind(&socket).expect("bind"));
         instance(socket, None).confirm_vmm_gone().await.unwrap();
         fs::remove_dir_all(dir).expect("remove fixture");
@@ -804,6 +806,7 @@ mod tests {
 
     #[tokio::test]
     async fn vmm_exit_is_detected_without_blocking() {
+        let _fork_guard = FORK_LOCK.lock().await;
         let dir = scratch_dir();
         let mut no_child = instance(dir.join("ch.sock"), None);
         assert!(!no_child.vmm_exited().unwrap());
@@ -825,6 +828,7 @@ mod tests {
 
     #[tokio::test]
     async fn owned_child_is_reaped_or_killed_before_cleanup() {
+        let _fork_guard = FORK_LOCK.lock().await;
         let dir = scratch_dir();
         let exited = tokio::process::Command::new("true").spawn().expect("spawn");
         let mut vm = instance(dir.join("ch.sock"), Some(exited));
