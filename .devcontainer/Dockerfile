@@ -5,6 +5,7 @@ RUN dnf do -y --action=install \
     rustup \
     clang-devel \
     protobuf-compiler \
+    protobuf-devel \
     cmake \
     ninja \
     just \

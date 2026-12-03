@@ -4,6 +4,7 @@ RUN apk add \
 	gcc \
 	musl-dev \
 	protoc \
+	protobuf-dev \
 	rustup \
 	zig
 RUN rustup-init \

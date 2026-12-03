@@ -29,7 +29,7 @@ Build the Agent binary with `cargo build --release` and run it on the host machi
 
 ```bash
 # Install dependencies (fedora)
-sudo dnf in -y clang-devel nftables cloud-hypervisor protobuf-compiler
+sudo dnf in -y clang-devel nftables cloud-hypervisor protobuf-compiler protobuf-devel
 
 # Build the Agent
 cargo build --release
@@ -54,7 +54,8 @@ ODOROBO_HOSTNAME=node-1
 ```
 
 The [local development stack](.local/dev/README.md) includes persistent etcd.
-`protobuf-compiler` is required at build time by `etcd-client`. This is the
+`etcd-client` needs `protoc` and the protobuf well-known types at build time,
+which Fedora ships as `protobuf-compiler` and `protobuf-devel`. This is the
 persistence foundation (issue #100), not automatic VM restart or HA: run only
 one active mutation manager until runtime fencing and recovery are implemented
 (issue #101).
