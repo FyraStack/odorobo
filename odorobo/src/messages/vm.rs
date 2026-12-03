@@ -1,10 +1,19 @@
 //! VM-related messages
 
+use std::time::Duration;
+
 use kameo::prelude::*;
 
 use serde::{Deserialize, Serialize};
 use ulid::Ulid;
 
+// has to cover the ~31s CH socket wait plus VM create and boot
+pub const VM_CREATE_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+pub const VM_STOP_TIMEOUT: Duration = Duration::from_secs(45);
+pub const VM_STOP_REQUEST_TIMEOUT: Duration =
+    VM_STOP_TIMEOUT.saturating_add(Duration::from_secs(15));
+
+use crate::cluster_state::PlacementRecord;
 use crate::manifest::VmManifest;
 
 /// Message to create a new VM
@@ -18,13 +27,35 @@ pub struct CreateVM {
     /// Provider-neutral VM intent. Cloud Hypervisor conversion happens in the
     /// Cloud Hypervisor driver on the destination agent.
     pub config: VmManifest,
+    #[serde(default)]
+    pub placement: Option<PlacementRecord>,
 }
 
 #[derive(Serialize, Deserialize, Reply, Debug)]
 pub struct CreateVMReply {
     pub config: Option<VmManifest>,
-    /// Serialized ID of the VM actor created by the agent.
-    pub actor_id: Option<Vec<u8>>,
+    pub actor_id: Option<ActorId>,
+    pub error: Option<CreateVMError>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct CreateVMError {
+    pub message: String,
+    pub runtime_absent: bool,
+}
+
+impl CreateVMReply {
+    #[must_use]
+    pub fn rejected<M: Into<String>>(message: M, runtime_absent: bool) -> Self {
+        Self {
+            config: None,
+            actor_id: None,
+            error: Some(CreateVMError {
+                message: message.into(),
+                runtime_absent,
+            }),
+        }
+    }
 }
 
 /// Message to delete a VM's config from the agent, shutting it down
@@ -66,19 +97,32 @@ pub struct MigrateVMReceiveReply {
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct DeleteVM {
     pub vmid: Ulid,
+    #[serde(default)]
+    pub placement: Option<PlacementRecord>,
+    // finalize even if the owner agent is gone. the operator is vouching that
+    // the node is dead, bc a partitioned node could keep running the VM.
+    #[serde(default)]
+    pub force: bool,
 }
 
 #[derive(Serialize, Deserialize, Reply, Debug, Clone)]
-pub struct DeleteVMReply;
+pub struct DeleteVMReply {
+    pub error: Option<String>,
+}
 
-/// Shuts down a VM temporarily
+// there's no stopped state yet, so this drops the durable records just like
+// DeleteVM and bringing the VM back means creating it again
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct ShutdownVM {
     pub vmid: Ulid,
+    #[serde(default)]
+    pub placement: Option<PlacementRecord>,
 }
 
-#[derive(Serialize, Deserialize, Reply, Debug)]
-pub struct ShutdownVMReply;
+#[derive(Serialize, Deserialize, Reply, Debug, Clone)]
+pub struct ShutdownVMReply {
+    pub error: Option<String>,
+}
 
 /// List VMs on an agent
 #[derive(Serialize, Deserialize, Debug)]
@@ -106,9 +150,10 @@ pub struct GetVMInfoReply {
 #[derive(Serialize, Deserialize, Debug)]
 pub struct GetVMHeartbeat;
 
-#[derive(Serialize, Deserialize, Reply, Debug, Clone, Copy)]
+#[derive(Serialize, Deserialize, Reply, Debug, Clone)]
 pub struct GetVMHeartbeatReply {
     pub vmid: Ulid,
+    pub error: Option<String>,
 }
 
 /// Retrieve the retained serial-console output for a VM.

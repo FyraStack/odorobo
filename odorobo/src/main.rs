@@ -3,6 +3,8 @@
 
 pub mod actors;
 mod ch_driver;
+pub mod cluster_state;
+
 pub mod config;
 pub mod http_api;
 mod manifest;
@@ -20,6 +22,7 @@ use stable_eyre::{Result, eyre::eyre};
 use crate::actors::agent_actor::AgentActor;
 use crate::actors::http_actor::HTTPActor;
 use crate::actors::scheduler_actor::SchedulerActor;
+use crate::cluster_state::StateStore;
 use crate::config::Config;
 use crate::utils::actor_names::{AGENT, HTTP_API_SERVER, SCHEDULER};
 use crate::utils::{connect_to_swarm, init};
@@ -71,25 +74,46 @@ fn mainloop(term: &Arc<AtomicBool>, config: Config) -> Result<()> {
 async fn inner_main(config: Config) -> Result<()> {
     tracing::info!("Starting odorobo");
 
+    let etcd_settings = config.etcd_settings()?;
+    let state_store = Arc::new(
+        StateStore::connect(&etcd_settings)
+            .await
+            .map_err(|error| eyre!("unable to connect to etcd: {error}"))?,
+    );
+    tracing::info!("Connected to etcd for durable cluster state");
+
     let local_peer_id = connect_to_swarm().unwrap();
     tracing::info!(?local_peer_id, "Peer ID");
 
     // start agents
-    let agent_actor = AgentActor::spawn(config.clone());
+    let agent_actor = AgentActor::spawn((config.clone(), Arc::clone(&state_store)));
+    agent_actor
+        .wait_for_startup_with_result(|result| result.map_err(|error| error.to_string()))
+        .await
+        .map_err(|error| eyre!("agent startup failed: {error}"))?;
     agent_actor.register(AGENT).await?;
 
     if config.get_manager_enabled() {
-        let scheduler_actor = SchedulerActor::spawn(());
+        let scheduler_actor = SchedulerActor::spawn(Arc::clone(&state_store));
+        scheduler_actor
+            .wait_for_startup_with_result(|result| result.map_err(|error| error.to_string()))
+            .await
+            .map_err(|error| eyre!("scheduler startup failed: {error}"))?;
         let http_actor = HTTPActor::spawn(scheduler_actor.clone());
+        http_actor.wait_for_startup().await;
 
         scheduler_actor.register(SCHEDULER).await?;
         http_actor.register(HTTP_API_SERVER).await?;
 
         scheduler_actor.wait_for_shutdown().await;
         http_actor.wait_for_shutdown().await;
+        drop(http_actor);
+        drop(scheduler_actor);
     }
+    drop(state_store);
 
     agent_actor.wait_for_shutdown().await;
+    drop(agent_actor);
 
     Ok(())
 }

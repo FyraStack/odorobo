@@ -3,7 +3,7 @@ use crate::messages::vm::{AgentListVMs, DeleteVM, GetConsoleHistory, GetVMInfo, 
 use crate::{
     actors::http_actor::HTTPActor,
     messages::vm::CreateVM,
-    types::{CreateVMRequest, VMListResponse, VmId},
+    types::{CreateVMRequest, DeleteVMQuery, VMListResponse, VmId},
     utils::OdoroboError,
 };
 use aide::axum::{
@@ -12,7 +12,7 @@ use aide::axum::{
 };
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::header,
     response::IntoResponse,
 };
@@ -61,6 +61,7 @@ async fn create_vm(
     let message = CreateVM {
         vmid: request.vm.id,
         config: request.vm,
+        placement: None,
     };
 
     let reply = state.ask(message).await?;
@@ -73,8 +74,15 @@ async fn create_vm(
 async fn delete_vm(
     State(state): State<ActorRef<HTTPActor>>,
     Path(VmId(vmid)): Path<VmId>,
+    Query(query): Query<DeleteVMQuery>,
 ) -> Result<impl IntoApiResponse, OdoroboError> {
-    let _reply = state.ask(DeleteVM { vmid }).await?;
+    let _reply = state
+        .ask(DeleteVM {
+            vmid,
+            placement: None,
+            force: query.force,
+        })
+        .await?;
 
     Ok(Json(()))
 }
@@ -83,7 +91,12 @@ async fn shutdown_vm(
     State(state): State<ActorRef<HTTPActor>>,
     Path(VmId(vmid)): Path<VmId>,
 ) -> Result<impl IntoApiResponse, OdoroboError> {
-    let _reply = state.ask(ShutdownVM { vmid }).await?;
+    let _reply = state
+        .ask(ShutdownVM {
+            vmid,
+            placement: None,
+        })
+        .await?;
 
     Ok(Json(()))
 }
