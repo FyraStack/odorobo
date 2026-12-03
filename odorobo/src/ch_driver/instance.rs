@@ -11,9 +11,11 @@ use stable_eyre::{
 use std::{
     env,
     fs::{self, File},
+    future::Future,
     io::BufWriter,
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
+    time::Duration,
 };
 use thiserror::Error;
 use tokio::task::JoinHandle;
@@ -33,6 +35,9 @@ pub type ConsoleStream = std::fs::File;
 
 const DEFAULT_RUNTIME_ROOT_DIR: &str = "/run/odorobo";
 const RUNTIME_ROOT_ENV_VAR: &str = "ODOROBO_RUNTIME_DIR";
+// the CH client has no request timeout, so a VMM that accepts on its socket but
+// never answers would otherwise wedge whoever is waiting on it forever
+const CH_API_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct VMInstance {
     pub id: String,
@@ -357,20 +362,35 @@ impl VMInstance {
         }
     }
 
-    pub async fn info(&self) -> Result<VmInfo> {
-        self.conn()
-            .vm_info_get()
+    async fn bounded<T, E, F>(&self, operation: &str, request: F) -> Result<T>
+    where
+        F: Future<Output = std::result::Result<T, E>>,
+        ChApiError: From<E>,
+    {
+        tokio::time::timeout(CH_API_TIMEOUT, request)
             .await
+            .map_err(|_| {
+                eyre!(
+                    "CH API timed out after {CH_API_TIMEOUT:?} during {operation} for VM {}",
+                    self.vm_id()
+                )
+            })?
             .map_err(ChApiError::from)
-            .wrap_err(eyre!("Failed to get VM info for {}", self.vm_id()))
+            .wrap_err(eyre!("Failed to {operation} for VM {}", self.vm_id()))
+    }
+
+    pub async fn info(&self) -> Result<VmInfo> {
+        self.bounded("get VM info", self.conn().vm_info_get()).await
     }
 
     pub async fn shutdown(&self) -> Result<()> {
-        self.conn()
-            .shutdown_vm()
+        self.bounded("shut down VM", self.conn().shutdown_vm())
             .await
-            .map_err(ChApiError::from)
-            .wrap_err(eyre!("Failed to shutdown VM {}", self.vm_id()))
+    }
+
+    async fn shutdown_vmm(&self) -> Result<()> {
+        self.bounded("shut down VMM", self.conn().shutdown_vmm())
+            .await
     }
 
     pub async fn acpi_power_button(&self) -> Result<()> {
@@ -385,11 +405,14 @@ impl VMInstance {
     }
 
     pub async fn ping(&self) -> Result<VmmPingResponse> {
-        self.conn()
-            .vmm_ping_get()
-            .await
-            .map_err(ChApiError::from)
-            .wrap_err(eyre!("Failed to ping VM {}", self.vm_id()))
+        self.bounded("ping VMM", self.conn().vmm_ping_get()).await
+    }
+
+    pub fn vmm_exited(&mut self) -> Result<bool> {
+        match self.child_process.as_mut() {
+            Some(child) => Ok(child.try_wait()?.is_some()),
+            None => Ok(false),
+        }
     }
 
     /// Spawn a Cloud Hypervisor process and optionally create/boot its VM.
@@ -426,7 +449,7 @@ impl VMInstance {
         const MAX_ATTEMPTS: u32 = 31;
         for attempt in 0..MAX_ATTEMPTS {
             info!(vm_id = id, attempt, "Checking if CH socket is available");
-            if instance.conn().vmm_ping_get().await.is_ok() {
+            if instance.ping().await.is_ok() {
                 info!(vm_id = id, "CH socket available");
                 if let Some(vm_config) = vm_config {
                     info!(boot, ?vm_config, "Creating VM config");
@@ -471,12 +494,17 @@ impl VMInstance {
                 ) {
                     self.shutdown().await?;
                 }
-                self.conn()
-                    .shutdown_vmm()
-                    .await
-                    .map_err(ChApiError::from)
-                    .wrap_err("failed to confirm VMM shutdown; runtime data retained")?;
-                self.reap_child().await?;
+                // CH can exit before it flushes the shutdown reply, so a failed
+                // call only matters if the VMM is actually still around
+                match self.shutdown_vmm().await {
+                    Ok(()) => self.reap_child().await?,
+                    Err(error) => self.confirm_vmm_gone().await.map_err(|gone_error| {
+                        eyre!(
+                            "failed to confirm VMM shutdown; runtime data retained: \
+                             {gone_error:#} (API error: {error:#})"
+                        )
+                    })?,
+                }
                 if self.vm_config.is_none() {
                     self.vm_config = Some(info.config);
                 }
@@ -771,6 +799,27 @@ mod tests {
         let socket = dir.join("ch.sock");
         let _listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind");
         assert!(instance(socket, None).confirm_vmm_gone().await.is_err());
+        fs::remove_dir_all(dir).expect("remove fixture");
+    }
+
+    #[tokio::test]
+    async fn vmm_exit_is_detected_without_blocking() {
+        let dir = scratch_dir();
+        let mut no_child = instance(dir.join("ch.sock"), None);
+        assert!(!no_child.vmm_exited().unwrap());
+
+        let running = tokio::process::Command::new("sleep")
+            .arg("600")
+            .spawn()
+            .expect("spawn");
+        let mut vm = instance(dir.join("ch.sock"), Some(running));
+        assert!(!vm.vmm_exited().unwrap());
+        vm.confirm_vmm_gone().await.unwrap();
+
+        let mut exited = tokio::process::Command::new("true").spawn().expect("spawn");
+        exited.wait().await.expect("wait");
+        let mut vm = instance(dir.join("ch.sock"), Some(exited));
+        assert!(vm.vmm_exited().unwrap());
         fs::remove_dir_all(dir).expect("remove fixture");
     }
 

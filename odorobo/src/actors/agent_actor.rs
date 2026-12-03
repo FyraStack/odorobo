@@ -279,6 +279,13 @@ impl Message<CreateVM> for AgentActor {
                 error: Some(error),
             };
         }
+        if self
+            .vms
+            .get(&vmid)
+            .is_some_and(|existing| !existing.actor_ref.is_alive())
+        {
+            self.remove_vm(vmid);
+        }
         if let Some(existing) = self.vms.get(&vmid) {
             if existing.config != msg.config {
                 return CreateVMReply {

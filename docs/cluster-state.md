@@ -67,10 +67,16 @@ owner, which validates the marker before tearing anything down:
   not answer is not confirmation. Teardown releases resources using the
   transformed VM config saved in the runtime directory.
 - A VMM process owned by the agent that stops answering its API is killed and
-  reaped before cleanup.
+  reaped before cleanup. Every Cloud Hypervisor API call is bounded at 10
+  seconds, so a hung VMM cannot wedge its VM actor's mailbox.
+- A VMM process that exits on its own (crash, OOM kill) stops its VM actor
+  within about a second; the actor's teardown cleans up the runtime directory.
+  The durable records stay until an explicit delete or shutdown.
 
 A missing owner, an unconfirmed teardown, a timeout, or a teardown error leaves
-the marker and both records in place; retrying the same request is safe. Only a
+the marker and both records in place; retrying the same request is safe. A
+delete may take over a stuck shutdown (`stopping` becomes `deleting`, keeping
+the owner and generation), but a shutdown is never accepted over a delete. Only a
 confirmed teardown allows an exact owner/generation/lifecycle compare-and-delete
 of the pair. Finalizing an already-absent pair is idempotent, while an
 incomplete pair is rejected and retained for investigation. An etcd error

@@ -241,7 +241,11 @@ fn plan_stop(vmid: Ulid, intent: StopIntent, raw: &RawVmPair) -> Result<StopPlan
     if placement.lifecycle == intent.lifecycle() {
         return Ok(StopPlan::AlreadyMarked(placement));
     }
-    if placement.lifecycle != PlacementLifecycle::Active {
+    // shutdown and delete finalize the same way, so a delete may take over a
+    // stuck shutdown. a delete is never downgraded back to a shutdown though
+    let escalates_stop =
+        placement.lifecycle == PlacementLifecycle::Stopping && intent == StopIntent::Delete;
+    if placement.lifecycle != PlacementLifecycle::Active && !escalates_stop {
         return Err(StateError::Conflict);
     }
     placement.lifecycle = intent.lifecycle();
@@ -1069,6 +1073,36 @@ mod tests {
         stop_marker,
         stop_marker_is_durable_and_preserves_manager_owner_and_generation
     );
+
+    async fn delete_takes_over_a_stuck_shutdown(store: &StateStore) {
+        let vmid = Ulid::generate();
+        let (_, original) = create_pair(store, vmid).await;
+        let stopping = store
+            .begin_vm_stop(vmid, StopIntent::Shutdown)
+            .await
+            .unwrap();
+        let deleting = store.begin_vm_stop(vmid, StopIntent::Delete).await.unwrap();
+        assert_eq!(deleting.lifecycle, PlacementLifecycle::Deleting);
+        assert_eq!(deleting.node, original.node);
+        assert_eq!(deleting.generation, original.generation);
+        assert!(matches!(
+            store.complete_vm_stop(&stopping).await,
+            Err(StateError::Conflict)
+        ));
+        assert!(matches!(
+            store.begin_vm_stop(vmid, StopIntent::Shutdown).await,
+            Err(StateError::Conflict)
+        ));
+        store.complete_vm_stop(&deleting).await.unwrap();
+        assert!(
+            store
+                .get_vm_state::<serde_json::Value>(vmid)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    store_scenario!(delete_escalation, delete_takes_over_a_stuck_shutdown);
 
     async fn completion_compare_rejects_stale_generation_and_retries_exactly(store: &StateStore) {
         let vmid = Ulid::generate();

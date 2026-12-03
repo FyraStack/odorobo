@@ -1,4 +1,4 @@
-use std::{collections::VecDeque, sync::Arc};
+use std::{collections::VecDeque, sync::Arc, time::Duration};
 
 use crate::messages::vm::{
     DeleteVM, GetConsoleHistory, GetConsoleHistoryReply, GetVMHeartbeat, GetVMHeartbeatReply,
@@ -206,7 +206,7 @@ impl Actor for VMActor {
     type Error = Report;
 
     #[tracing::instrument(skip_all)]
-    async fn on_start((vmid, vm_config): Self::Args, _actor_ref: ActorRef<Self>) -> Result<Self> {
+    async fn on_start((vmid, vm_config): Self::Args, actor_ref: ActorRef<Self>) -> Result<Self> {
         // Boot is manifest intent, not a Cloud Hypervisor default. Preserve it
         // separately because VMInstance also supports create-without-boot paths.
         let boot = vm_config
@@ -230,6 +230,8 @@ impl Actor for VMActor {
             }
             return Err(error);
         }
+
+        Self::watch_vmm_process(actor_ref.downgrade());
 
         Ok(Self {
             vmid,
@@ -268,6 +270,47 @@ impl Actor for VMActor {
         // info!(vmid = %self.vmid, ?res, "VM process exited");
 
         Ok(())
+    }
+}
+
+const VMM_EXIT_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+
+struct CheckVmmProcess;
+
+impl VMActor {
+    // weak ref so the watcher never keeps a stopped actor alive. it polls through
+    // the mailbox bc the child handle lives in VMInstance and destroy() needs it
+    fn watch_vmm_process(actor_ref: WeakActorRef<Self>) {
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(VMM_EXIT_CHECK_INTERVAL);
+            loop {
+                interval.tick().await;
+                let Some(actor_ref) = actor_ref.upgrade() else {
+                    return;
+                };
+                if actor_ref.tell(CheckVmmProcess).await.is_err() {
+                    return;
+                }
+            }
+        });
+    }
+}
+
+impl Message<CheckVmmProcess> for VMActor {
+    type Reply = ();
+
+    async fn handle(&mut self, _msg: CheckVmmProcess, ctx: &mut Context<Self, Self::Reply>) {
+        if self.destroyed {
+            return;
+        }
+        match self.vm_instance.vmm_exited() {
+            Ok(false) => {}
+            Ok(true) => {
+                error!(vmid = %self.vmid, "VMM process exited outside of teardown, stopping VM actor");
+                _ = ctx.actor_ref().stop_gracefully().await;
+            }
+            Err(error) => warn!(vmid = %self.vmid, ?error, "Unable to check VMM process state"),
+        }
     }
 }
 
