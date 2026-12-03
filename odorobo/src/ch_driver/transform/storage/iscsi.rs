@@ -1,7 +1,7 @@
 //! iSCSI initiator transformer for storage backend
 //! resolves iscsi:// URIs by logging into the iSCSI target and returning the local
 //! block device path for the specified target and LUN, e.g. /dev/disk/by-path/ip-*
-use super::{Ownership, StorageDriver, command, wait_for_device};
+use super::{Acquisition, Ownership, StorageDriver, UDEV_WAIT, command, wait_for_udev_link};
 use async_trait::async_trait;
 use stable_eyre::{
     Result,
@@ -26,11 +26,33 @@ pub struct ISCSITarget {
     pub lun: u32,
 }
 
+// systemd's `format_lun_number` in src/udev/udev-builtin-path_id.c. LUNs under
+// 256 are plain decimal, everything else gets the swapped 64-bit hex form
+fn format_lun(lun: u32) -> String {
+    if lun < 256 {
+        format!("lun-{lun}")
+    } else {
+        format!(
+            "lun-0x{:04x}{:04x}00000000",
+            lun & 0xffff,
+            (lun >> 16) & 0xffff
+        )
+    }
+}
+
 impl ISCSITarget {
+    // the udev by-path link, built like systemd's `path_id` does it:
+    // `ip-%s:%s-iscsi-%s-%s` from the raw `persistent_address`/`persistent_port`,
+    // so IPv6 portals show up without brackets there (they only belong in
+    // `iscsiadm -p`)
     pub fn to_device_path(&self) -> PathBuf {
+        let (address, port) = self.host.rsplit_once(':').unwrap_or((&self.host, ""));
         PathBuf::from(format!(
-            "/dev/disk/by-path/ip-{}-iscsi-{}-lun-{}",
-            self.host, self.iqn, self.lun
+            "/dev/disk/by-path/ip-{}:{}-iscsi-{}-{}",
+            address.trim_matches(['[', ']']),
+            port,
+            self.iqn,
+            format_lun(self.lun)
         ))
     }
 
@@ -364,6 +386,12 @@ impl TryFrom<&Url> for ISCSITarget {
             uri.scheme() == "iscsi",
             "iSCSI storage URI must use the iscsi:// scheme"
         );
+        // CHAP secrets belong in the node record, not a URI that ends up in the
+        // registry key and logs
+        ensure!(
+            uri.username().is_empty() && uri.password().is_none(),
+            "iSCSI storage URI must not include credentials"
+        );
         ensure!(
             uri.query().is_none() && uri.fragment().is_none(),
             "iSCSI storage URI must not include a query or fragment"
@@ -450,15 +478,15 @@ impl StorageDriver for ISCSIStorage {
         Ok(format!("iscsi://{}/{}", target.host, target.iqn))
     }
 
-    async fn acquire(&self, uri: &Url) -> Result<Ownership> {
-        ISCSITarget::try_from(uri)?.attach().await
+    async fn acquire(&self, uri: &Url) -> Result<Acquisition> {
+        ISCSITarget::try_from(uri)?.attach().await.map(Into::into)
     }
 
     async fn is_attached(&self, uri: &Url) -> Result<bool> {
         ISCSITarget::try_from(uri)?.session_exists().await
     }
 
-    async fn resolve(&self, uri: &Url) -> Result<PathBuf> {
+    async fn resolve(&self, uri: &Url, _handle: Option<&Path>) -> Result<PathBuf> {
         let target = ISCSITarget::try_from(uri)?;
         let session = target
             .session_by_persistent_portal()
@@ -472,16 +500,17 @@ impl StorageDriver for ISCSIStorage {
             })?;
         target.ensure_session_matches_reserved_key(&session)?;
         let device = session.to_device_path();
-        if !wait_for_device(&device).await {
-            return Err(eyre!(
-                "iSCSI device {} did not appear after login",
-                device.display()
-            ));
-        }
+        // login returns before udev has scanned the LUNs and made the by-path
+        // link, same as the RBD udev path showing up a bit after the map
+        ensure!(
+            wait_for_udev_link(&device, None, UDEV_WAIT).await,
+            "iSCSI device {} did not appear within {UDEV_WAIT:?} after login",
+            device.display()
+        );
         Ok(device)
     }
 
-    async fn release(&self, uri: &Url) -> Result<()> {
+    async fn release(&self, uri: &Url, _handle: Option<&Path>) -> Result<()> {
         ISCSITarget::try_from(uri)?.detach().await
     }
 }
@@ -597,14 +626,14 @@ mod tests {
             ISCSIStorage.resource_key(uri)
         }
 
-        async fn acquire(&self, uri: &Url) -> Result<Ownership> {
+        async fn acquire(&self, uri: &Url) -> Result<Acquisition> {
             let target = ISCSITarget::try_from(uri)?;
             if target.has_matching_session_at(&self.root).await? {
-                return Ok(Ownership::Borrowed);
+                return Ok(Acquisition::borrowed());
             }
             self.logins.fetch_add(1, Ordering::SeqCst);
             synthetic_session(&self.root, 17, self.persistent, Some(self.runtime)).await;
-            Ok(Ownership::Owned)
+            Ok(Ownership::Owned.into())
         }
 
         async fn is_attached(&self, uri: &Url) -> Result<bool> {
@@ -613,7 +642,7 @@ mod tests {
                 .await
         }
 
-        async fn resolve(&self, uri: &Url) -> Result<PathBuf> {
+        async fn resolve(&self, uri: &Url, _handle: Option<&Path>) -> Result<PathBuf> {
             let target = ISCSITarget::try_from(uri)?;
             let session = target
                 .session_by_persistent_portal_at(&self.root)
@@ -623,7 +652,7 @@ mod tests {
             Ok(session.to_device_path())
         }
 
-        async fn release(&self, uri: &Url) -> Result<()> {
+        async fn release(&self, uri: &Url, _handle: Option<&Path>) -> Result<()> {
             let target = ISCSITarget::try_from(uri)?;
             let session = target
                 .session_by_persistent_portal_at(&self.root)
@@ -1004,12 +1033,92 @@ mod tests {
     }
 
     #[test]
-    fn ipv6_portals_preserve_brackets_for_device_and_cli() {
+    fn ipv6_portals_keep_brackets_for_cli_but_not_by_path() {
         let target =
             ISCSITarget::try_from(&Url::parse("iscsi://[::1]/iqn.test/0").unwrap()).unwrap();
+        // `iscsiadm -p` takes the bracketed portal
         assert_eq!(target.host, "[::1]:3260");
         assert_eq!(split_portal(&target.host).unwrap(), ("::1", 3260));
         assert_eq!(format_portal("::1", 3260), "[::1]:3260");
+        // path_id prints persistent_address as-is, which has no brackets
+        assert_eq!(
+            target.to_device_path(),
+            PathBuf::from("/dev/disk/by-path/ip-::1:3260-iscsi-iqn.test-lun-0")
+        );
+        let target = ISCSITarget {
+            host: format_portal("fd00:1::17", 3261),
+            iqn: "iqn.test".to_owned(),
+            lun: 3,
+        };
+        assert_eq!(
+            target.to_device_path(),
+            PathBuf::from("/dev/disk/by-path/ip-fd00:1::17:3261-iscsi-iqn.test-lun-3")
+        );
+    }
+
+    #[tokio::test]
+    async fn ipv6_session_by_path_uses_raw_persistent_address() {
+        let root =
+            std::env::temp_dir().join(format!("odorobo-iscsi-ipv6-{}", ulid::Ulid::generate()));
+        synthetic_session(&root, 17, "fd00::17\n", Some("fd00::17\n")).await;
+        let target =
+            ISCSITarget::try_from(&Url::parse("iscsi://[fd00::17]/iqn.test/1").unwrap()).unwrap();
+        let session = target
+            .session_by_persistent_portal_at(&root)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(session.host, "[fd00::17]:3260");
+        assert_eq!(
+            session.to_device_path(),
+            PathBuf::from("/dev/disk/by-path/ip-fd00::17:3260-iscsi-iqn.test-lun-1")
+        );
+        tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[test]
+    fn large_luns_use_systemd_path_id_hex_format() {
+        // values worked out by hand from format_lun_number in systemd's
+        // src/udev/udev-builtin-path_id.c
+        for (lun, name) in [
+            (0, "lun-0"),
+            (255, "lun-255"),
+            (256, "lun-0x0100000000000000"),
+            (0x4100, "lun-0x4100000000000000"),
+            (0x0001_0002, "lun-0x0002000100000000"),
+            (u32::MAX, "lun-0xffffffff00000000"),
+        ] {
+            assert_eq!(format_lun(lun), name, "{lun}");
+            let target = ISCSITarget {
+                host: "10.0.0.1:3260".to_owned(),
+                iqn: "iqn.test".to_owned(),
+                lun,
+            };
+            assert_eq!(
+                target.to_device_path(),
+                PathBuf::from(format!(
+                    "/dev/disk/by-path/ip-10.0.0.1:3260-iscsi-iqn.test-{name}"
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn credentials_in_iscsi_uris_are_rejected() {
+        for input in [
+            "iscsi://user:secret@san/iqn.x:tgt/1",
+            "iscsi://user@san/iqn.x:tgt/1",
+            "iscsi://:secret@san/iqn.x:tgt/1",
+        ] {
+            let error = ISCSITarget::parse_uri(input).unwrap_err();
+            assert!(
+                error.to_string().contains("credentials"),
+                "{input}: {error:#}"
+            );
+            let uri = Url::parse(input).unwrap();
+            assert!(ISCSITarget::try_from(&uri).is_err(), "accepted {input}");
+            assert!(ISCSIStorage.resource_key(&uri).is_err(), "accepted {input}");
+        }
     }
 
     #[test]

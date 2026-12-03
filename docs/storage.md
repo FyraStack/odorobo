@@ -11,8 +11,13 @@ the Ceph lifecycle contract described here. iSCSI URIs must be exactly
 `iscsi://<portal>[:<port>]/<iqn>/<lun>` (port defaults to 3260), where `<lun>`
 is plain decimal digits that fit in 32 bits, optionally written `lun<n>`. The
 LUN is required. URIs with a malformed or out-of-range LUN, extra path segments,
-a query or fragment, or a percent-encoded portal or IQN are rejected before any
-login rather than falling back to LUN 0. This defines behavior for new
+credentials (`user:secret@`), a query or fragment, or a percent-encoded portal
+or IQN are rejected before any login rather than falling back to LUN 0.
+Configure CHAP credentials in the open-iscsi node record instead. After login,
+the driver waits up to 10 seconds for udev to create the LUN's
+`/dev/disk/by-path/ip-<address>:<port>-iscsi-<iqn>-lun-<n>` link (named the way
+systemd's `path_id` names it: IPv6 addresses appear without brackets, and LUNs
+of 256 or more use its `lun-0x…` form). This defines behavior for new
 manifest attachments; it does not migrate existing Odorobo deployments or
 rewrite existing local images. A manifest attachment has a stable
 attachment ID, one source (`uri` or `volume_id`), and an optional `read_only`
@@ -47,9 +52,10 @@ Specify an existing RBD image as `rbd://<pool>/<image>`:
 
 The pool and image are part of the VM attachment URI, not a local cache path.
 For the initial contract, pool and image names use ASCII letters, digits, `.`,
-`_`, or `-`; names cannot be empty or start with `-`. Pool names must be
-lowercase; the transformer validates the original URI and rejects case variants
-rather than normalizing them. The URI must have exactly one image path segment.
+`_`, or `-`; names cannot be empty or start with `-`. Pool and image names are
+case-sensitive, as in Ceph, and are passed through unchanged. The transformer
+validates the original URI and rejects any URI that URL parsing would rewrite
+rather than normalizing it. The URI must have exactly one image path segment.
 Credentials, ports, query parameters, fragments, namespaces, and snapshot
 selectors are not accepted. In particular,
 `rbd://pool/ns/image` and `rbd://pool/image@snapshot` are not supported by this
@@ -91,10 +97,23 @@ only the pool capabilities needed by the node. Pool and image selection is
 configured per attachment in its `rbd://` URI.
 
 Odorobo asks `rbd device map` not to wait on a udev event in its own namespace.
+It records the device node that `rbd device map` prints (for example
+`/dev/rbd3`) alongside the VM's storage lease and later unmaps that exact
+device, because `rbd device unmap <pool>/<image>` only removes the first of
+several mappings of the same image. `rbd device map` also maps an
+already-mapped image a second time (it only warns), so if
+`rbd device list --format json` shows more than one mapping of the image right
+after Odorobo's map, or the printed device doesn't match the listing, the result
+is treated as ambiguous: the mapping is kept as Odorobo-owned with no recorded
+device, and teardown refuses to unmap it until an operator reconciles it (see
+below). Mapping and listing require a Ceph release whose `rbd device list` JSON
+includes the `namespace` field (Nautilus or newer).
+
 When the host's Ceph udev rule is present, the driver prefers the stable path
-`/dev/rbd/<pool>/<image>`. Otherwise, it falls back to the device reported by
-`rbd device list` (for example `/dev/rbd0`). The udev rule commonly provided by
-Ceph packages is:
+`/dev/rbd/<pool>/<image>` (for a mapping Odorobo created, only when it points
+at the recorded device). Otherwise, it falls back to the recorded device, or
+for a pre-existing mapping to the device reported by `rbd device list`. The
+udev rule commonly provided by Ceph packages is:
 
 ```udev
 KERNEL=="rbd[0-9]*", ENV{DEVTYPE}=="disk", PROGRAM="/usr/bin/ceph-rbdnamer %k", SYMLINK+="rbd/%c"

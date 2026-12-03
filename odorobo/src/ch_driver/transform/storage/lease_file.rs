@@ -12,6 +12,8 @@ const LEASE_FILE_NAME: &str = "storage-leases.json";
 pub struct PersistedLease {
     pub key: String,
     pub uri: Url,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<PathBuf>,
 }
 
 #[derive(Serialize, Deserialize)]

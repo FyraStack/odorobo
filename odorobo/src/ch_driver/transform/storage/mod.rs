@@ -27,6 +27,40 @@ pub enum Ownership {
     Borrowed,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Acquisition {
+    pub ownership: Ownership,
+    // the exact local thing our command created, like the /dev/rbdN that
+    // `rbd device map` printed. resolve and release go by this instead of
+    // looking the resource up again and grabbing whatever matches first
+    pub handle: Option<PathBuf>,
+}
+
+impl Acquisition {
+    pub const fn borrowed() -> Self {
+        Self {
+            ownership: Ownership::Borrowed,
+            handle: None,
+        }
+    }
+
+    pub const fn owned_handle(handle: PathBuf) -> Self {
+        Self {
+            ownership: Ownership::Owned,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl From<Ownership> for Acquisition {
+    fn from(ownership: Ownership) -> Self {
+        Self {
+            ownership,
+            handle: None,
+        }
+    }
+}
+
 #[async_trait]
 pub trait StorageDriver: Send + Sync {
     fn scheme(&self) -> &'static str;
@@ -42,29 +76,50 @@ pub trait StorageDriver: Send + Sync {
         Ok(uri.to_string())
     }
 
-    async fn acquire(&self, uri: &Url) -> Result<Ownership>;
+    async fn acquire(&self, uri: &Url) -> Result<Acquisition>;
 
     async fn is_attached(&self, uri: &Url) -> Result<bool>;
 
-    async fn resolve(&self, uri: &Url) -> Result<PathBuf>;
+    // `handle` is whatever the owning acquisition recorded, and every VM leasing
+    // the same resource gets the same one
+    async fn resolve(&self, uri: &Url, handle: Option<&Path>) -> Result<PathBuf>;
 
-    async fn release(&self, uri: &Url) -> Result<()>;
+    async fn release(&self, uri: &Url, handle: Option<&Path>) -> Result<()>;
 }
 
-async fn wait_for_device(path: &Path) -> bool {
-    for _ in 0..100 {
-        if path.exists() {
-            return true;
+const UDEV_POLL: Duration = Duration::from_millis(100);
+// how long resolve waits for a udev symlink (RBD's /dev/rbd/<pool>/<image>,
+// iSCSI's /dev/disk/by-path link) to show up after acquiring
+const UDEV_WAIT: Duration = Duration::from_secs(10);
+
+// with a `target`, the link also has to point at it, so a stale or reused link
+// for something else doesn't count
+async fn wait_for_udev_link(link: &Path, target: Option<&Path>, wait: Duration) -> bool {
+    let started = tokio::time::Instant::now();
+    loop {
+        if let Ok(resolved) = tokio::fs::canonicalize(link).await {
+            let Some(target) = target else {
+                return true;
+            };
+            let target = tokio::fs::canonicalize(target)
+                .await
+                .unwrap_or_else(|_| target.to_path_buf());
+            if resolved == target {
+                return true;
+            }
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        if started.elapsed() >= wait {
+            return false;
+        }
+        tokio::time::sleep(UDEV_POLL).await;
     }
-    false
 }
 
 struct KeyState {
     uri: Url,
     backend: Arc<dyn StorageDriver>,
     ownership: Ownership,
+    handle: Option<PathBuf>,
     vmids: HashSet<String>,
     failed_release: Option<String>,
 }
@@ -160,6 +215,7 @@ impl StorageDriverTransformer {
                         uri: lease.uri,
                         backend: Arc::clone(backend),
                         ownership: Ownership::Owned,
+                        handle: lease.handle,
                         vmids: HashSet::new(),
                         failed_release: None,
                     })
@@ -197,9 +253,9 @@ impl StorageDriverTransformer {
         let key = backend.resource_key(&uri)?;
         let acquired = self.acquire(vmid, &key, &uri, backend).await;
         let persisted = self.persist(vmid).await;
-        acquired?;
+        let handle = acquired?;
         persisted?;
-        backend.resolve(&uri).await
+        backend.resolve(&uri, handle.as_deref()).await
     }
 
     async fn acquire(
@@ -208,7 +264,7 @@ impl StorageDriverTransformer {
         key: &str,
         uri: &Url,
         backend: &Arc<dyn StorageDriver>,
-    ) -> Result<()> {
+    ) -> Result<Option<PathBuf>> {
         let slot = {
             let mut registry = self.restored_registry()?;
             registry.remember(vmid, key);
@@ -222,12 +278,18 @@ impl StorageDriverTransformer {
                 ));
             }
             state.vmids.insert(vmid.to_owned());
-            return Ok(());
+            return Ok(state.handle.clone());
         }
-        let (ownership, result) = match backend.acquire(uri).await {
-            Ok(ownership) => (Some(ownership), Ok(())),
+        let (acquisition, result) = match backend.acquire(uri).await {
+            Ok(acquisition) => {
+                let handle = acquisition.handle.clone();
+                (Some(acquisition), Ok(handle))
+            }
             Err(error) => match backend.is_attached(uri).await {
-                Ok(attached) => (attached.then_some(Ownership::Owned), Err(error)),
+                Ok(attached) => (
+                    attached.then(|| Acquisition::from(Ownership::Owned)),
+                    Err(error),
+                ),
                 Err(probe_error) => (
                     None,
                     Err(eyre!(
@@ -236,11 +298,12 @@ impl StorageDriverTransformer {
                 ),
             },
         };
-        if let Some(ownership) = ownership {
+        if let Some(Acquisition { ownership, handle }) = acquisition {
             *guard = Some(KeyState {
                 uri: uri.clone(),
                 backend: Arc::clone(backend),
                 ownership,
+                handle,
                 vmids: HashSet::from([vmid.to_owned()]),
                 failed_release: None,
             });
@@ -288,7 +351,10 @@ impl StorageDriverTransformer {
         let last_holder = state.vmids.len() == 1;
         if last_holder
             && state.ownership == Ownership::Owned
-            && let Err(error) = state.backend.release(&state.uri).await
+            && let Err(error) = state
+                .backend
+                .release(&state.uri, state.handle.as_deref())
+                .await
         {
             match state.backend.is_attached(&state.uri).await {
                 Ok(false) => warn!(
@@ -341,6 +407,7 @@ impl StorageDriverTransformer {
                 leases.push(PersistedLease {
                     key,
                     uri: state.uri.clone(),
+                    handle: state.handle.clone(),
                 });
             }
         }
@@ -408,11 +475,13 @@ fn parse_storage_uri(path: &str) -> Result<Option<Url>> {
             }
             Ok(Some(uri))
         }
+        // same case-insensitive scheme check for every built-in backend, so
+        // `ISCSI://[` or `FILE://[` fails closed just like `RBD://[`
         Err(error)
-            if raw_uri_scheme(path).as_deref() == Some("rbd")
-                || ["file://", "iscsi://"]
-                    .iter()
-                    .any(|prefix| path.starts_with(prefix)) =>
+            if matches!(
+                raw_uri_scheme(path).as_deref(),
+                Some("rbd" | "iscsi" | "file")
+            ) =>
         {
             Err(eyre!("Invalid supported storage URI: {error}"))
         }
@@ -484,6 +553,9 @@ mod tests {
         attached: HashSet<String>,
         fail_release_once: bool,
         fail_probe: bool,
+        handle: Option<PathBuf>,
+        resolved_handles: Vec<Option<PathBuf>>,
+        released_handles: Vec<Option<PathBuf>>,
     }
 
     struct MockStorage(Arc<Mutex<MockState>>);
@@ -494,14 +566,17 @@ mod tests {
             "mock"
         }
 
-        async fn acquire(&self, uri: &Url) -> Result<Ownership> {
+        async fn acquire(&self, uri: &Url) -> Result<Acquisition> {
             let mut state = self.0.lock().unwrap();
             state.acquisitions.push(uri.to_string());
             let result = match uri.path() {
                 "/fail-acquire" => return Err(eyre!("acquisition failed without resources")),
-                "/borrowed" => return Ok(Ownership::Borrowed),
+                "/borrowed" => return Ok(Acquisition::borrowed()),
                 "/fail-but-attached" => Err(eyre!("login timed out after the session came up")),
-                _ => Ok(Ownership::Owned),
+                _ => Ok(state
+                    .handle
+                    .clone()
+                    .map_or_else(|| Ownership::Owned.into(), Acquisition::owned_handle)),
             };
             state.attached.insert(uri.to_string());
             drop(state);
@@ -516,16 +591,22 @@ mod tests {
             Ok(state.attached.contains(uri.as_str()))
         }
 
-        async fn resolve(&self, uri: &Url) -> Result<PathBuf> {
+        async fn resolve(&self, uri: &Url, handle: Option<&Path>) -> Result<PathBuf> {
+            self.0
+                .lock()
+                .unwrap()
+                .resolved_handles
+                .push(handle.map(Path::to_owned));
             if uri.path() == "/fail-resolve" {
                 return Err(eyre!("device discovery failed"));
             }
             Ok(PathBuf::from("/dev/mock"))
         }
 
-        async fn release(&self, uri: &Url) -> Result<()> {
+        async fn release(&self, uri: &Url, handle: Option<&Path>) -> Result<()> {
             let mut state = self.0.lock().unwrap();
             state.releases.push(uri.to_string());
+            state.released_handles.push(handle.map(Path::to_owned));
             if std::mem::take(&mut state.fail_release_once) {
                 return Err(eyre!("release failed"));
             }
@@ -600,12 +681,86 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
-        assert!(
+        // Ceph pool names are case-sensitive and the url crate leaves non-special
+        // hosts alone, so mixed case is passed through as-is
+        assert_eq!(
             parse_storage_uri("rbd://UPPER/image")
-                .unwrap_err()
-                .to_string()
-                .contains("must be lowercase")
+                .unwrap()
+                .unwrap()
+                .host_str(),
+            Some("UPPER")
         );
+        for path in ["ISCSI://[", "FILE://["] {
+            assert!(parse_storage_uri(path).is_err(), "accepted {path:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn udev_wait_only_accepts_links_to_the_expected_target() {
+        let root = std::env::temp_dir().join(format!("odorobo-udev-{}", ulid::Ulid::generate()));
+        tokio::fs::create_dir_all(&root).await.unwrap();
+        let ours = root.join("rbd3");
+        let other = root.join("rbd4");
+        tokio::fs::write(&ours, "").await.unwrap();
+        tokio::fs::write(&other, "").await.unwrap();
+        let link = root.join("link");
+        let wait = Duration::from_millis(50);
+        assert!(!wait_for_udev_link(&link, None, wait).await);
+        tokio::fs::symlink(&other, &link).await.unwrap();
+        assert!(wait_for_udev_link(&link, None, wait).await);
+        assert!(wait_for_udev_link(&link, Some(&other), wait).await);
+        assert!(!wait_for_udev_link(&link, Some(&ours), wait).await);
+        tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn owner_handle_reaches_every_resolve_and_the_final_release() {
+        let state = Arc::new(Mutex::new(MockState {
+            handle: Some(PathBuf::from("/dev/rbd3")),
+            ..MockState::default()
+        }));
+        let transform = transformer(&state);
+        transform
+            .transform("owner", &mut config(&["mock://handle/disk"]))
+            .await
+            .unwrap();
+        transform
+            .transform("borrower", &mut config(&["mock://handle/disk"]))
+            .await
+            .unwrap();
+        transform.release_vm("owner").await.unwrap();
+        transform.release_vm("borrower").await.unwrap();
+        let ours = Some(PathBuf::from("/dev/rbd3"));
+        let state = state.lock().unwrap();
+        assert_eq!(state.resolved_handles, [ours.clone(), ours.clone()]);
+        assert_eq!(state.released_handles, [ours]);
+    }
+
+    #[tokio::test]
+    async fn restarted_agent_releases_with_the_persisted_handle() {
+        let state = Arc::new(Mutex::new(MockState {
+            handle: Some(PathBuf::from("/dev/rbd3")),
+            ..MockState::default()
+        }));
+        let root = lease_root();
+        transformer_with(&state, &Arc::default(), Some(&root))
+            .transform("vm", &mut config(&["mock://handle/persisted"]))
+            .await
+            .unwrap();
+        assert_eq!(
+            lease_file::load(&root, "vm").unwrap()[0].handle,
+            Some(PathBuf::from("/dev/rbd3"))
+        );
+
+        transformer_with(&state, &Arc::default(), Some(&root))
+            .teardown("vm", &mut VmConfig::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            state.lock().unwrap().released_handles,
+            [Some(PathBuf::from("/dev/rbd3"))]
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     struct RbdMockStorage(Arc<Mutex<MockState>>);
@@ -616,20 +771,20 @@ mod tests {
             "rbd"
         }
 
-        async fn acquire(&self, uri: &Url) -> Result<Ownership> {
+        async fn acquire(&self, uri: &Url) -> Result<Acquisition> {
             self.0.lock().unwrap().acquisitions.push(uri.to_string());
-            Ok(Ownership::Owned)
+            Ok(Ownership::Owned.into())
         }
 
         async fn is_attached(&self, _uri: &Url) -> Result<bool> {
             Ok(false)
         }
 
-        async fn resolve(&self, _uri: &Url) -> Result<PathBuf> {
+        async fn resolve(&self, _uri: &Url, _handle: Option<&Path>) -> Result<PathBuf> {
             Ok(PathBuf::from("/dev/fake-rbd"))
         }
 
-        async fn release(&self, uri: &Url) -> Result<()> {
+        async fn release(&self, uri: &Url, _handle: Option<&Path>) -> Result<()> {
             self.0.lock().unwrap().releases.push(uri.to_string());
             Ok(())
         }
