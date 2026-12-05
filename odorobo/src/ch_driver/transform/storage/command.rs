@@ -1,5 +1,3 @@
-//! runs storage CLIs with a time limit. A CLI we killed might've already handed
-//! work off to a daemon/kernel, so any error after spawn is always uncertain
 use super::super::StorageAcquisition;
 use stable_eyre::{Report, Result, eyre::eyre};
 use std::{process::Output, process::Stdio, time::Duration};
@@ -36,8 +34,6 @@ impl CommandFailure {
     ) -> Result<StorageAcquisition> {
         match self {
             Self::BeforeSpawn(error) => Err(error),
-            // checking that it's not there right away isn't enough. A daemon or
-            // kernel request could still finish after we killed/reaped the CLI
             Self::Uncertain(error) => Ok(StorageAcquisition::uncertain(error)),
         }
     }
@@ -45,18 +41,22 @@ impl CommandFailure {
 
 struct RunningCommand {
     child: Option<Child>,
-    group: i32,
+    process_group_id: i32,
 }
 
 impl RunningCommand {
-    fn terminate(&mut self) {
-        // the CLI's helpers might inherit its output pipes, so kill the whole
-        // process group, not just the leader, before we try to reap it.
+    fn mark_reaped(&mut self) {
+        self.child.take();
+    }
+
+    fn kill_process_group(&mut self) {
         // SAFETY: spawn put the child in a new group whose id is its PID.
         // That id is always positive, so this can't hit our own process group
         unsafe {
             libc::kill(
-                self.group.checked_neg().expect("positive child PID"),
+                self.process_group_id
+                    .checked_neg()
+                    .expect("positive child PID"),
                 libc::SIGKILL,
             )
         };
@@ -66,54 +66,56 @@ impl RunningCommand {
     }
 
     async fn kill_and_reap(&mut self) {
-        self.terminate();
+        self.kill_process_group();
         let child = self.child.as_mut().expect("running child");
         if let Ok(Ok(_)) = tokio::time::timeout(REAP_TIMEOUT, child.wait()).await {
-            self.child.take();
+            self.mark_reaped();
         } else {
-            // a process stuck in an uninterruptible kernel call might not get
-            // reaped quickly. Leave a waiter in the background instead of blocking
-            // storage forever. kill_on_drop also handles runtime shutdown/cancellation
-            let mut child = self.child.take().expect("running child");
-            tokio::spawn(async move {
-                _ = child.wait().await;
-            });
+            let unreaped = self.child.take().expect("running child");
+            reap_in_background(unreaped);
         }
     }
+}
+
+fn reap_in_background(mut child: Child) {
+    tokio::spawn(async move {
+        _ = child.wait().await;
+    });
 }
 
 impl Drop for RunningCommand {
     fn drop(&mut self) {
         if self.child.is_some() {
-            self.terminate();
-            // Tokio's kill_on_drop and orphan reaper handle us getting cancelled
-            // while waiting on either the command or the cleanup
+            self.kill_process_group();
         }
     }
 }
 
-/// `strict` makes going over the limit an error. Only stdout gets parsed, so a
-/// chatty stderr just gets cut off instead of making the outcome uncertain
-async fn capture(mut reader: impl AsyncRead + Unpin, strict: bool) -> std::io::Result<Vec<u8>> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Truncation {
+    MakesOutcomeUncertain,
+    Allowed,
+}
+
+async fn capture(
+    mut reader: impl AsyncRead + Unpin,
+    truncation: Truncation,
+) -> std::io::Result<Vec<u8>> {
     let mut output = Vec::new();
     let mut truncated = false;
     let mut buffer = vec![0; 8192];
     loop {
         let count = reader.read(&mut buffer).await?;
         if count == 0 {
-            return if truncated && strict {
-                // like, a truncated `rbd device list` could hide an existing mapping
-                // and make us think we own it when we don't
+            return if truncated && truncation == Truncation::MakesOutcomeUncertain {
                 Err(std::io::Error::other("storage CLI output exceeded limit"))
             } else {
                 Ok(output)
             };
         }
-        // keep draining after we hit the cap so a chatty CLI can't deadlock on
-        // its pipes, but don't keep the extra output around in memory
-        let keep = count.min(OUTPUT_LIMIT.saturating_sub(output.len()));
-        truncated |= keep != count;
-        output.extend_from_slice(&buffer[..keep]);
+        let kept_after_draining = count.min(OUTPUT_LIMIT.saturating_sub(output.len()));
+        truncated |= kept_after_draining != count;
+        output.extend_from_slice(&buffer[..kept_after_draining]);
     }
 }
 
@@ -138,19 +140,20 @@ async fn run_with_timeout(
         .map_err(|error| {
             CommandFailure::BeforeSpawn(eyre!("Failed to execute {operation}: {error}"))
         })?;
-    let group =
+    let process_group_id =
         i32::try_from(child.id().expect("spawned child PID")).expect("kernel PID must fit pid_t");
     let mut running = RunningCommand {
         child: Some(child),
-        group,
+        process_group_id,
     };
     let child = running.child.as_mut().expect("running child");
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
     let output = tokio::time::timeout(timeout, async {
-        let (stdout, stderr) = tokio::try_join!(capture(stdout, true), capture(stderr, false))?;
-        // reap after draining the pipes. If a helper inherited them, we hold on to
-        // the leader's PID until the group is killed so the PID/group id can't get reused
+        let (stdout, stderr) = tokio::try_join!(
+            capture(stdout, Truncation::MakesOutcomeUncertain),
+            capture(stderr, Truncation::Allowed)
+        )?;
         let status = child.wait().await?;
         Ok::<_, std::io::Error>(Output {
             status,
@@ -161,8 +164,7 @@ async fn run_with_timeout(
     .await;
     let error = match output {
         Ok(Ok(output)) => {
-            // reaped it, so disarm the cancellation guard
-            running.child.take();
+            running.mark_reaped();
             return Ok(output);
         }
         Ok(Err(error)) => eyre!("Failed to wait for {operation}: {error}; outcome is uncertain"),
@@ -259,7 +261,6 @@ mod tests {
             .trim()
             .parse()
             .unwrap();
-        // SIGKILL alone isn't enough, the leader has to get reaped too.
         // SAFETY: signal zero just checks if the test child PID exists
         assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
         assert_eq!(

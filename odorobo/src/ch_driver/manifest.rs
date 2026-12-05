@@ -50,8 +50,7 @@ pub fn to_vm_config(manifest: &VmManifest, runtime_dir: &Path) -> Result<VmConfi
         .collect::<Vec<_>>();
 
     // Unlike cloud-init, vsock has a direct Cloud Hypervisor representation, so
-    // the declarative manifest fields can be passed through once the node-local
-    // allocator has filled in the (optional) guest CID
+    // the declarative manifest fields can be passed through without a sidecar.
     let vsock = desired
         .vsock
         .as_ref()
@@ -75,8 +74,6 @@ pub fn to_vm_config(manifest: &VmManifest, runtime_dir: &Path) -> Result<VmConfi
     let memory_size = i64::try_from(desired.compute.memory_bytes)
         .map_err(|_| eyre!("memory size exceeds Cloud Hypervisor limits"))?;
 
-    // only create the seed image once every other fallible conversion has
-    // succeeded, so rejected configs don't leave runtime files behind
     let cloud_init_disk = desired
         .cloud_init
         .as_ref()
@@ -132,9 +129,6 @@ pub fn to_vm_config(manifest: &VmManifest, runtime_dir: &Path) -> Result<VmConfi
     })
 }
 
-/// reject storage IDs that clash with devices we generate from enabled manifest
-/// features. Cloud Hypervisor needs device IDs to be unique across disks and
-/// vsock devices
 fn validate_generated_device_ids(manifest: &VmManifest) -> Result<()> {
     let desired = &manifest.desired;
     for (feature_enabled, generated_id, feature_name) in [

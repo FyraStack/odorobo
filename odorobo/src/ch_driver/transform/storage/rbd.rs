@@ -113,7 +113,6 @@ impl RbdImage {
         PathBuf::from(format!("/dev/rbd/{}/{}", self.pool, self.image))
     }
 
-    /// maps the RBD image. If it's already mapped we borrow it instead of owning it
     #[tracing::instrument(skip(self))]
     pub async fn map(&self) -> Result<StorageAcquisition> {
         let rbd_path = self.rbd_path();
@@ -147,12 +146,10 @@ impl RbdImage {
             "rbd map failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        // it not being there before we ran the command doesn't mean a mapping now
-        // is ours. Something else could've mapped it while our command failed
-        let exists = rbd_map_list()
+        let mapped_after_failure = rbd_map_list()
             .await
             .map(|mappings| mappings.iter().any(|(path, _)| path == &rbd_path));
-        StorageAcquisition::after_failed_command(error, exists)
+        StorageAcquisition::after_failed_command(error, mapped_after_failure)
     }
 
     /// Unmaps the RBD image from the kernel block device.

@@ -42,17 +42,16 @@ Odorobo should provision. It contains:
 - `boot`: whether to start after provisioning and optional firmware/kernel/
   command-line intent.
 - `cloud_init`: paired NoCloud user-data and meta-data, plus optional
-  vendor-data. The Cloud Hypervisor driver writes these files to a FAT seed
-  image labelled `CIDATA` and attaches it as a read-only raw disk. The image is
-  kept in the VM runtime directory and removed when the VM is deleted or shut
-  down; keep credentials in these fields private accordingly.
-- `vsock`: optional guest CID and the desired host-side socket location. When
-  omitted, the node-local agent allocates a stable CID; explicitly requested
-  CIDs are reserved and checked for conflicts on that node. An automatically
-  assigned CID is reported under `observed.vsock_guest_cid`, while
-  `desired.vsock.guest_cid` remains unset so another node can allocate its own
-  local CID. See [guest provisioning](provisioning.md)
-  for the guest kernel, host proxy socket, restart, and migration requirements.
+  vendor-data. The Cloud Hypervisor driver attaches them as a read-only
+  `CIDATA` seed disk.
+- `vsock`: optional guest CID and the host-side socket path. If the CID is
+  omitted, the node-local agent allocates one and reports it under
+  `observed.vsock_guest_cid`, leaving `desired.vsock.guest_cid` unset so another
+  node can allocate its own. A requested CID that's already in use on the node
+  fails creation.
+
+See [guest provisioning](provisioning.md) for guest requirements, CID leases,
+and migration limits.
 
 `observed` is reported by Odorobo and is never used as desired input. It records
 status, the node currently running the VM, the provider's runtime state, an
@@ -76,14 +75,11 @@ non-zero vCPUs and memory, and satisfy these relationships:
   their strictness, and `inverse` negates a rule's result. `lt` and `gt` comparisons require exactly one
   finite numeric value.
 - Every network must have a non-empty, non-whitespace ID.
-- Cloud-init must provide non-empty user-data and meta-data together. Optional
-  vendor-data must not be empty. The seed-image builder caps images at 64 MiB;
-  this is not an API payload allowance. Distributed actor requests are limited
-  to 1 MiB and HTTP JSON bodies to 2 MiB, including the rest of the manifest
-  and serialization overhead. Keep provisioning snippets well below 1 MiB.
-- An explicitly supplied vsock guest CID must be between 3 and 4294967294
-  (CIDs 0-2 and `u32::MAX` are reserved); an omitted CID is allocated by the
-  node. The socket must be an absolute path.
+- Cloud-init must provide non-empty user-data and meta-data together, and
+  vendor-data, if present, must not be empty. Keep the snippets well under
+  1 MiB, the actor request limit for the whole manifest.
+- An explicit vsock guest CID must be between 3 and 4294967294. The socket must
+  be an absolute path.
 
 Invalid field combinations are rejected during deserialization, as are unknown
 fields, rather than silently interpreted. New fields should be added in a future manifest version when they

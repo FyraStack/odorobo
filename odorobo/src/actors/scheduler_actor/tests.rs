@@ -1,5 +1,5 @@
 use super::{
-    CachedActorKind, CachedVMActor, SchedulerActor, VmLifecycle, VmPlacement,
+    CachedActorKind, CachedVMActor, SchedulerActor, VmLifecycle, VmPlacement, VmTombstone,
     scheduling::{
         affinity_delta, evaluate_affinity_rule, evaluate_table_value, has_capacity,
         pending_resources_for_agent,
@@ -404,7 +404,10 @@ fn settled_failed_create_cleanup_allows_corrected_recreate() {
     scheduler.settle_failed_create_cleanup(vmid, owner, true, true);
 
     assert!(!scheduler.vm_delete_targets.contains_key(&vmid));
-    assert_ne!(scheduler.vm_tombstones.get(&vmid), Some(&true));
+    assert_ne!(
+        scheduler.vm_tombstones.get(&vmid),
+        Some(&VmTombstone::DeleteCleanupPending)
+    );
     assert!(!scheduler.create_is_confirmed(vmid));
 }
 
@@ -418,7 +421,10 @@ fn uncertain_failed_create_cleanup_retains_owner_and_blocks_recreate() {
     scheduler.settle_failed_create_cleanup(vmid, owner, true, false);
 
     assert!(scheduler.vm_delete_targets[&vmid].contains_key(&owner));
-    assert_eq!(scheduler.vm_tombstones.get(&vmid), Some(&true));
+    assert_eq!(
+        scheduler.vm_tombstones.get(&vmid),
+        Some(&VmTombstone::DeleteCleanupPending)
+    );
 }
 
 #[test]
@@ -441,8 +447,6 @@ fn unknown_create_retry_waits_for_acceptance_or_discovery() {
 
     assert!(!scheduler.create_is_confirmed(vmid));
 
-    // a successful agent reply saves the effective config even before status
-    // discovery sees the new VM
     scheduler
         .vm_effective_manifests
         .insert(vmid, test_manifest(1, 1));
@@ -683,23 +687,30 @@ fn unrelated_success_cannot_complete_delete_and_failures_survive_retries() {
     scheduler.remember_vm_delete_owner(vmid, source);
     scheduler.remember_vm_delete_owner(vmid, destination);
     scheduler.remove_vm_intent(vmid);
-    scheduler.vm_tombstones.insert(vmid, true);
+    scheduler
+        .vm_tombstones
+        .insert(vmid, VmTombstone::DeleteCleanupPending);
     scheduler.acknowledge_vm_delete_owner(vmid, unrelated);
     assert!(!scheduler.finish_vm_delete(vmid));
     assert_eq!(scheduler.vm_delete_targets[&vmid].len(), 2);
 
     scheduler.acknowledge_vm_delete_owner(vmid, source);
-    // stale discovery and retries shouldn't undo progress we already made
     scheduler.remember_vm_delete_owner(vmid, source);
     scheduler.remove_vm_intent(vmid);
     assert!(scheduler.vm_delete_targets[&vmid][&source].confirmed);
     assert!(!scheduler.vm_delete_targets[&vmid][&destination].confirmed);
     assert!(!scheduler.finish_vm_delete(vmid));
-    assert_eq!(scheduler.vm_tombstones.get(&vmid), Some(&true));
+    assert_eq!(
+        scheduler.vm_tombstones.get(&vmid),
+        Some(&VmTombstone::DeleteCleanupPending)
+    );
     scheduler.acknowledge_vm_delete_owner(vmid, destination);
     assert!(scheduler.finish_vm_delete(vmid));
     assert!(!scheduler.vm_delete_targets.contains_key(&vmid));
-    assert_eq!(scheduler.vm_tombstones.get(&vmid), Some(&false));
+    assert_eq!(
+        scheduler.vm_tombstones.get(&vmid),
+        Some(&VmTombstone::Deleted)
+    );
 }
 
 #[test]
@@ -713,7 +724,6 @@ fn delete_owner_routes_to_replacement_actor_on_same_peer_only() {
     assert_eq!(owner, super::VmDeleteOwner::vm(vm));
     assert!(owner.matches_agent(replacement));
     assert!(!owner.matches_agent(unrelated));
-    // a VM with no peer info shouldn't get matched to some unrelated local agent
     assert!(
         !super::VmDeleteOwner::vm(super::ActorId::new(3)).matches_agent(super::ActorId::new(1))
     );

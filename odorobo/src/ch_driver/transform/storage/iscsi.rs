@@ -15,7 +15,6 @@ use std::{
 };
 use tokio::process::Command;
 
-// shared privately with RBD so we don't have to touch storage/mod.rs
 #[path = "command.rs"]
 pub(super) mod command;
 use tracing::info;
@@ -39,24 +38,20 @@ impl ISCSITarget {
         ))
     }
 
-    /// sessions are shared across LUNs, so check sysfs instead of just this LUN's
-    /// by-path symlink, which might not exist yet if the target's already logged in
     async fn session_exists(&self) -> Result<bool> {
         self.session_exists_at(Path::new("/sys/class")).await
     }
 
     async fn session_exists_at(&self, root: &Path) -> Result<bool> {
-        Ok(self.session_target_at(root).await?.is_some())
+        Ok(self.session_by_persistent_portal_at(root).await?.is_some())
     }
 
-    async fn session_target(&self) -> Result<Option<Self>> {
-        self.session_target_at(Path::new("/sys/class")).await
+    async fn session_by_persistent_portal(&self) -> Result<Option<Self>> {
+        self.session_by_persistent_portal_at(Path::new("/sys/class"))
+            .await
     }
 
-    /// open-iscsi keeps the node record's hostname in `persistent_address` even
-    /// when login used an IP. We use that persistent portal as the resource key,
-    /// and it's also what udev by-path lookup and node logout actually go by
-    async fn session_target_at(&self, root: &Path) -> Result<Option<Self>> {
+    async fn session_by_persistent_portal_at(&self, root: &Path) -> Result<Option<Self>> {
         let mut sessions = match tokio::fs::read_dir(root.join("iscsi_session")).await {
             Ok(sessions) => sessions,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -65,9 +60,8 @@ impl ISCSITarget {
         let (host, port) = split_portal(&self.host)?;
         let mut matched: Option<(String, Self)> = None;
         while let Some(session) = sessions.next_entry().await? {
-            // sessions can log out while we're scanning, so a missing file just
-            // means that session's gone, not that the whole scan failed
-            let Some(target) = read_sysfs(&session.path().join("targetname")).await? else {
+            let Some(target) = read_sysfs_if_present(&session.path().join("targetname")).await?
+            else {
                 continue;
             };
             if target.trim() != self.iqn {
@@ -95,8 +89,8 @@ impl ISCSITarget {
                     continue;
                 }
                 let (Some(address), Some(connection_port)) = (
-                    read_sysfs(&connection.path().join("persistent_address")).await?,
-                    read_sysfs(&connection.path().join("persistent_port")).await?,
+                    read_sysfs_if_present(&connection.path().join("persistent_address")).await?,
+                    read_sysfs_if_present(&connection.path().join("persistent_port")).await?,
                 ) else {
                     continue;
                 };
@@ -111,7 +105,8 @@ impl ISCSITarget {
                 if connection_port != port {
                     continue;
                 }
-                let runtime_address = read_sysfs(&connection.path().join("address")).await?;
+                let runtime_address =
+                    read_sysfs_if_present(&connection.path().join("address")).await?;
                 if portal_matches(host, port, address.trim(), runtime_address.as_deref()).await? {
                     let actual = Self {
                         host: format_portal(address.trim(), connection_port),
@@ -131,8 +126,6 @@ impl ISCSITarget {
                     }
                 }
             }
-            // logout is session-wide, so don't treat two connection portals in the
-            // same multi-connection session as separately keyed resources
             if inconsistent_portals
                 && matched
                     .as_ref()
@@ -150,7 +143,7 @@ impl ISCSITarget {
     #[tracing::instrument(skip(self))]
     pub async fn attach(&self) -> Result<StorageAcquisition> {
         if let Some(acquisition) = self
-            .existing_acquisition_at(Path::new("/sys/class"))
+            .borrow_existing_session_at(Path::new("/sys/class"))
             .await?
         {
             return Ok(acquisition);
@@ -170,45 +163,35 @@ impl ISCSITarget {
             Err(error) => return error.into_acquisition(),
         };
         if output.status.success() {
-            // iscsiadm can exit zero without actually logging in (like if the
-            // session showed up after our absence check). We only count it as
-            // ours if it says the login worked and there's exactly one matching
-            // session. Just seeing a session could be someone else racing us
-            if !confirms_login(&output.stdout, &self.iqn) {
+            if !confirms_exactly_one_new_login(&output.stdout, &self.iqn) {
                 return Ok(StorageAcquisition::uncertain(eyre!(
                     "iscsiadm exited successfully without confirming a new login"
                 )));
             }
-            return Ok(self.confirmed_acquisition_at(Path::new("/sys/class")).await);
+            return Ok(self
+                .acquisition_after_login_at(Path::new("/sys/class"))
+                .await);
         }
         let error = eyre!(
             "iscsiadm login failed (exit {:?}): {}",
             output.status.code(),
             String::from_utf8_lossy(&output.stderr)
         );
-        // even exit 15 (session exists) doesn't tell us who made the session after
-        // our absence check, so don't borrow or detach a session we're unsure about
         StorageAcquisition::after_failed_command(error, self.session_exists().await)
     }
 
-    async fn existing_acquisition_at(&self, root: &Path) -> Result<Option<StorageAcquisition>> {
-        let Some(session) = self.session_target_at(root).await? else {
+    async fn borrow_existing_session_at(&self, root: &Path) -> Result<Option<StorageAcquisition>> {
+        let Some(session) = self.session_by_persistent_portal_at(root).await? else {
             return Ok(None);
         };
-        // canonicalization happens before the registry reserves its key. If a
-        // session shows up in that gap, don't borrow it under a different key.
-        // Retrying resolution will find its persistent key
-        self.ensure_session_identity(&session)?;
+        self.ensure_session_matches_reserved_key(&session)?;
         Ok(Some(StorageAcquisition::borrowed()))
     }
 
-    async fn confirmed_acquisition_at(&self, root: &Path) -> StorageAcquisition {
-        match self.session_target_at(root).await {
-            Ok(Some(session)) => match self.ensure_session_identity(&session) {
+    async fn acquisition_after_login_at(&self, root: &Path) -> StorageAcquisition {
+        match self.session_by_persistent_portal_at(root).await {
+            Ok(Some(session)) => match self.ensure_session_matches_reserved_key(&session) {
                 Ok(()) => StorageAcquisition::owned(),
-                // login might've used an existing hostname node record or
-                // raced an alias acquisition. Never release a session under a
-                // different key than the one we reserved before login
                 Err(error) => StorageAcquisition::uncertain(error),
             },
             Ok(None) => StorageAcquisition::uncertain(eyre!(
@@ -220,7 +203,7 @@ impl ISCSITarget {
         }
     }
 
-    fn ensure_session_identity(&self, session: &Self) -> Result<()> {
+    fn ensure_session_matches_reserved_key(&self, session: &Self) -> Result<()> {
         if normalized_portal(&self.host)? != normalized_portal(&session.host)? {
             return Err(eyre!(
                 "iSCSI session identity changed from {} to {}; refusing acquisition or \
@@ -234,11 +217,10 @@ impl ISCSITarget {
 
     #[tracing::instrument(skip(self))]
     pub async fn detach(&self) -> Result<()> {
-        // if the session's already gone that's fine, so retained cleanup can be retried
-        let Some(session) = self.session_target().await? else {
+        let Some(session) = self.session_by_persistent_portal().await? else {
             return Ok(());
         };
-        self.ensure_session_identity(&session)?;
+        self.ensure_session_matches_reserved_key(&session)?;
         info!(?session, "Detaching iSCSI target");
         let output = command::run(
             Command::new("iscsiadm").env("LC_ALL", "C").args([
@@ -256,7 +238,6 @@ impl ISCSITarget {
         .map_err(command::CommandFailure::into_release_report)?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            // keep logout's stderr around even if the session check itself fails
             if self
                 .session_exists()
                 .await
@@ -269,8 +250,7 @@ impl ISCSITarget {
     }
 }
 
-/// read a sysfs attribute, treating a missing file as `None`
-async fn read_sysfs(path: &Path) -> Result<Option<String>> {
+async fn read_sysfs_if_present(path: &Path) -> Result<Option<String>> {
     match tokio::fs::read_to_string(path).await {
         Ok(contents) => Ok(Some(contents)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -278,7 +258,7 @@ async fn read_sysfs(path: &Path) -> Result<Option<String>> {
     }
 }
 
-fn confirms_login(stdout: &[u8], iqn: &str) -> bool {
+fn confirms_exactly_one_new_login(stdout: &[u8], iqn: &str) -> bool {
     let target = format!(", target: {iqn}, portal: ");
     String::from_utf8_lossy(stdout)
         .lines()
@@ -347,13 +327,9 @@ async fn portal_matches(
     }
     let addresses = portal_addresses(host, port).await?;
     let persistent_ip = persistent.parse::<IpAddr>().ok();
-    // a numeric persistent portal and the portal it got redirected to are
-    // aliases of the same node, so both should map to the persistent key
     if persistent_ip.is_some_and(|address| addresses.contains(&address)) {
         return Ok(true);
     }
-    // a hostname node's current DNS doesn't tell us which peer it's actually
-    // connected to. Its exact name still works even if DNS changes or lookup fails
     if let Some(runtime) =
         runtime.and_then(|value| value.trim().trim_matches(['[', ']']).parse::<IpAddr>().ok())
     {
@@ -452,11 +428,7 @@ impl ISCSIStorage {
         if uri.host_str().is_none() {
             return Err(eyre!("iSCSI URI must have a portal host"));
         }
-        // the persistent portal stays the same across redirects and reconnects,
-        // unlike runtime addresses or a hostname's current DNS. Before login we
-        // keep the requested portal, and acquisition has to check that this exact
-        // key is still the session's identity before reporting owned/borrowed
-        let session = target.session_target_at(root).await?;
+        let session = target.session_by_persistent_portal_at(root).await?;
         let portal = normalized_portal(&session.as_ref().unwrap_or(&target).host)?;
         let (host, port) = split_portal(&portal)?;
         let mut canonical = uri.clone();
@@ -496,14 +468,17 @@ impl StorageDriver for ISCSIStorage {
 
     async fn resolve(&self, uri: &Url) -> Result<PathBuf> {
         let target = ISCSITarget::from(uri);
-        let session = target.session_target().await?.ok_or_else(|| {
-            eyre!(
-                "No iSCSI session found for portal {} and IQN {}",
-                target.host,
-                target.iqn
-            )
-        })?;
-        target.ensure_session_identity(&session)?;
+        let session = target
+            .session_by_persistent_portal()
+            .await?
+            .ok_or_else(|| {
+                eyre!(
+                    "No iSCSI session found for portal {} and IQN {}",
+                    target.host,
+                    target.iqn
+                )
+            })?;
+        target.ensure_session_matches_reserved_key(&session)?;
         Ok(session.to_device_path())
     }
 
@@ -630,27 +605,33 @@ mod tests {
 
         async fn acquire(&self, uri: &Url) -> Result<StorageAcquisition> {
             let target = ISCSITarget::from(uri);
-            if let Some(acquisition) = target.existing_acquisition_at(&self.root).await? {
+            if let Some(acquisition) = target.borrow_existing_session_at(&self.root).await? {
                 return Ok(acquisition);
             }
             self.logins.fetch_add(1, Ordering::SeqCst);
             synthetic_session(&self.root, 17, self.persistent, Some(self.runtime)).await;
             self.session_created.add_permits(1);
             self.publish_login.acquire().await.unwrap().forget();
-            Ok(target.confirmed_acquisition_at(&self.root).await)
+            Ok(target.acquisition_after_login_at(&self.root).await)
         }
 
         async fn resolve(&self, uri: &Url) -> Result<PathBuf> {
             let target = ISCSITarget::from(uri);
-            let session = target.session_target_at(&self.root).await?.unwrap();
-            target.ensure_session_identity(&session)?;
+            let session = target
+                .session_by_persistent_portal_at(&self.root)
+                .await?
+                .unwrap();
+            target.ensure_session_matches_reserved_key(&session)?;
             Ok(session.to_device_path())
         }
 
         async fn release(&self, uri: &Url) -> Result<()> {
             let target = ISCSITarget::from(uri);
-            let session = target.session_target_at(&self.root).await?.unwrap();
-            target.ensure_session_identity(&session)?;
+            let session = target
+                .session_by_persistent_portal_at(&self.root)
+                .await?
+                .unwrap();
+            target.ensure_session_matches_reserved_key(&session)?;
             self.logouts.fetch_add(1, Ordering::SeqCst);
             tokio::fs::remove_dir_all(self.root.join("iscsi_session/session17")).await?;
             tokio::fs::remove_dir_all(self.root.join("iscsi_connection/connection17:0")).await?;
@@ -709,7 +690,6 @@ mod tests {
         };
         transform.release_vm("owner").await.unwrap();
         assert_eq!(state.logouts.load(Ordering::SeqCst), 0);
-        // dropping the owner's reference shouldn't unmap the alias borrower's LUN
         assert_eq!(
             resolve_synthetic(&transform, "third", alias).await.unwrap(),
             path
@@ -747,8 +727,6 @@ mod tests {
             )
             .await
         });
-        // the alias has to wait for the owner to publish, not make a borrowed
-        // resource while the owner's login task is still acquiring
         let _elapsed = tokio::time::timeout(Duration::from_millis(25), &mut borrower)
             .await
             .unwrap_err();
@@ -809,8 +787,6 @@ mod tests {
 
     #[tokio::test]
     async fn hostname_owner_and_connected_alias_keep_the_prelogin_hostname_key() {
-        // this name has no DNS record on purpose. Alias lookup and final cleanup
-        // should go by the node identity in sysfs, not a fresh DNS lookup
         let state = SyntheticStorage::new("missing-odorobo-node.invalid", "192.0.2.18", false);
         let transform = synthetic_transformer(&state);
         let owner = "iscsi://missing-odorobo-node.invalid/iqn.test/0";
@@ -842,7 +818,11 @@ mod tests {
             std::env::temp_dir().join(format!("odorobo-iscsi-dns-{}", ulid::Ulid::generate()));
         synthetic_session(&root, 17, "localhost\n", Some("127.0.0.1\n")).await;
         let target = ISCSITarget::from(&Url::parse("iscsi://127.0.0.1/iqn.test/99").unwrap());
-        let session = target.session_target_at(&root).await.unwrap().unwrap();
+        let session = target
+            .session_by_persistent_portal_at(&root)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(session.host, "localhost:3260");
         assert_eq!(
             session.to_device_path(),
@@ -859,8 +839,6 @@ mod tests {
         let before = ISCSIStorage::canonical_uri_at(&requested, &root)
             .await
             .unwrap();
-        // an existing node can keep a hostname even though we asked to log in by
-        // IP. We don't track aliases, so this isn't the key we reserved
         synthetic_session(
             &root,
             17,
@@ -871,14 +849,14 @@ mod tests {
         let target = ISCSITarget::from(&before);
         assert!(
             target
-                .existing_acquisition_at(&root)
+                .borrow_existing_session_at(&root)
                 .await
                 .err()
                 .unwrap()
                 .to_string()
                 .contains("session identity changed")
         );
-        let after_login = target.confirmed_acquisition_at(&root).await;
+        let after_login = target.acquisition_after_login_at(&root).await;
         assert!(matches!(
             after_login.ownership,
             StorageOwnership::Uncertain(_)
@@ -892,13 +870,16 @@ mod tests {
         );
         let canonical_target = ISCSITarget::from(&after);
         let borrowed = canonical_target
-            .existing_acquisition_at(&root)
+            .borrow_existing_session_at(&root)
             .await
             .unwrap()
             .unwrap();
         assert!(matches!(borrowed.ownership, StorageOwnership::Borrowed));
-        // retrying or tearing down with the stale key shouldn't detach this session
-        assert!(target.ensure_session_identity(&canonical_target).is_err());
+        assert!(
+            target
+                .ensure_session_matches_reserved_key(&canonical_target)
+                .is_err()
+        );
         tokio::fs::remove_dir_all(root).await.unwrap();
     }
 
@@ -929,25 +910,29 @@ mod tests {
     async fn runtime_address_survives_dns_churn_and_lookup_failure() {
         let root =
             std::env::temp_dir().join(format!("odorobo-iscsi-runtime-{}", ulid::Ulid::generate()));
-        // localhost resolves to loopback, not the runtime address, so it shouldn't
-        // make us think the old session belongs to a new canonical IP
         synthetic_session(&root, 17, "localhost\n", Some("192.0.2.17\n")).await;
         let old = ISCSITarget::from(&Url::parse("iscsi://192.0.2.17/iqn.test/0").unwrap());
         assert_eq!(
-            old.session_target_at(&root).await.unwrap().unwrap().host,
+            old.session_by_persistent_portal_at(&root)
+                .await
+                .unwrap()
+                .unwrap()
+                .host,
             "localhost:3260"
         );
         let new = ISCSITarget::from(&Url::parse("iscsi://127.0.0.1/iqn.test/0").unwrap());
         assert!(!new.session_exists_at(&root).await.unwrap());
-        // even with the DNS record gone, we should still resolve and log out via
-        // the exact node portal. We don't need to look up this .invalid hostname
         tokio::fs::write(
             root.join("iscsi_connection/connection17:0/persistent_address"),
             "missing-odorobo-node.invalid\n",
         )
         .await
         .unwrap();
-        let session = old.session_target_at(&root).await.unwrap().unwrap();
+        let session = old
+            .session_by_persistent_portal_at(&root)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(session.host, "missing-odorobo-node.invalid:3260");
         assert_eq!(
             session.to_device_path(),
@@ -1009,7 +994,7 @@ mod tests {
         let target = ISCSITarget::from(&Url::parse("iscsi://127.0.0.1/iqn.test/0").unwrap());
         assert!(
             target
-                .session_target_at(&root)
+                .session_by_persistent_portal_at(&root)
                 .await
                 .unwrap_err()
                 .to_string()
@@ -1021,15 +1006,15 @@ mod tests {
     #[test]
     fn zero_exit_or_session_presence_alone_does_not_prove_new_login() {
         let success = b"Logging in to target...\nLogin to [iface: default, target: iqn.test, portal: 127.0.0.1,3260] successful.\n";
-        assert!(confirms_login(success, "iqn.test"));
-        assert!(!confirms_login(success, "iqn.other"));
-        assert!(!confirms_login(
+        assert!(confirms_exactly_one_new_login(success, "iqn.test"));
+        assert!(!confirms_exactly_one_new_login(success, "iqn.other"));
+        assert!(!confirms_exactly_one_new_login(
             b"iscsiadm: 1 session requested, but 1 already present.\n",
             "iqn.test"
         ));
-        assert!(!confirms_login(b"", "iqn.test"));
+        assert!(!confirms_exactly_one_new_login(b"", "iqn.test"));
         let multiple = [success.as_slice(), success.as_slice()].concat();
-        assert!(!confirms_login(&multiple, "iqn.test"));
+        assert!(!confirms_exactly_one_new_login(&multiple, "iqn.test"));
     }
 
     #[test]

@@ -13,6 +13,7 @@ use crate::manifest::VmManifest;
 
 use super::{
     CachedVMActor, SchedulerActor, VmDeleteOwner, VmDeleteTarget, VmLifecycle, VmPlacement,
+    VmTombstone,
 };
 
 // Pending creates are given time to appear in an agent status update.
@@ -154,9 +155,6 @@ impl SchedulerActor {
         data_cache.remove(&vmid);
     }
 
-    /// remembers a node that might still have a VM process or stopped CID lease.
-    /// A VM dropping out of status or a placement expiring doesn't mean the CID
-    /// was released
     pub(super) fn remember_vm_delete_owner(&mut self, vmid: Ulid, owner: VmDeleteOwner) {
         let agent = self.known_agent_refs.get(&owner).cloned();
         let target = self
@@ -173,7 +171,6 @@ impl SchedulerActor {
         }
     }
 
-    /// updates the agent ref we route to without changing which node owns cleanup
     pub(super) fn remember_agent_ref(&mut self, agent: &RemoteActorRef<AgentActor>) {
         let owner = VmDeleteOwner::agent(agent.id());
         if self
@@ -191,12 +188,8 @@ impl SchedulerActor {
         }
     }
 
-    /// grabs every possible owner before stop/delete or eviction wipes that info.
-    /// Old per-VM owners stick around even once status stops reporting the VM
     pub(super) fn capture_vm_delete_owners(&mut self, vmid: Ulid) {
         if self.vm_tombstones.contains_key(&vmid) {
-            // we already captured everything. Only explicit late discovery can
-            // add owners now, not stale cache/index data
             return;
         }
         let mut owners = AHashSet::new();
@@ -231,8 +224,6 @@ impl SchedulerActor {
             if agent.data.vms.contains(&vmid) {
                 owners.insert(VmDeleteOwner::agent(agent.actor_ref.id()));
             }
-            // remember every agent's ref so we can resolve placements even if no
-            // full status has reported the VM yet
             self.known_agent_refs
                 .entry(VmDeleteOwner::agent(agent.actor_ref.id()))
                 .or_insert_with(|| agent.actor_ref.clone());
@@ -242,9 +233,6 @@ impl SchedulerActor {
         }
     }
 
-    /// only counts a create retry as confirmed if we recorded the agent accepting
-    /// it or discovered the actor. A pending placeholder on its own could be a
-    /// request where we don't know if it ever made it
     pub(super) fn create_is_confirmed(&self, vmid: Ulid) -> bool {
         self.vm_effective_manifests.contains_key(&vmid)
             || self
@@ -262,9 +250,6 @@ impl SchedulerActor {
             })
     }
 
-    /// sorts out cleanup owners after the agent explicitly rejected a create and
-    /// a lookup found no VM actor. If cleanup wasn't acked, it stays a delete
-    /// target and blocks recreating the VM until a later delete retry works
     pub(super) fn settle_failed_create_cleanup(
         &mut self,
         vmid: Ulid,
@@ -273,7 +258,8 @@ impl SchedulerActor {
         cleanup_confirmed: bool,
     ) {
         if !cleanup_confirmed {
-            self.vm_tombstones.insert(vmid, true);
+            self.vm_tombstones
+                .insert(vmid, VmTombstone::DeleteCleanupPending);
             return;
         }
 
@@ -289,12 +275,11 @@ impl SchedulerActor {
         }
 
         if !self.finish_vm_delete(vmid) && self.vm_delete_targets.contains_key(&vmid) {
-            self.vm_tombstones.insert(vmid, true);
+            self.vm_tombstones
+                .insert(vmid, VmTombstone::DeleteCleanupPending);
         }
     }
 
-    /// only marks an owner that actually acked. Failures and missing routes stay
-    /// pending across retries, no matter what other agents reply
     pub(super) fn acknowledge_vm_delete_owner(&mut self, vmid: Ulid, owner: VmDeleteOwner) {
         if let Some(target) = self
             .vm_delete_targets
@@ -305,13 +290,12 @@ impl SchedulerActor {
         }
     }
 
-    /// deletion only finishes once every known owner has replied with a success
     pub(super) fn finish_vm_delete(&mut self, vmid: Ulid) -> bool {
         if self.vm_delete_targets.get(&vmid).is_some_and(|targets| {
             !targets.is_empty() && targets.values().all(|target| target.confirmed)
         }) {
             self.vm_delete_targets.remove(&vmid);
-            self.vm_tombstones.insert(vmid, false);
+            self.vm_tombstones.insert(vmid, VmTombstone::Deleted);
             true
         } else {
             false
@@ -319,11 +303,12 @@ impl SchedulerActor {
     }
 
     /// Removes VM intent and every actor-ID association so reconciliation cannot
-    /// recreate a VM after an explicit stop or delete request. We still keep
-    /// the cleanup owners around on purpose, including for shutdown's stopped CID leases
+    /// recreate a VM after an explicit stop or delete request.
     pub(super) fn remove_vm_intent(&mut self, vmid: Ulid) {
         self.capture_vm_delete_owners(vmid);
-        self.vm_tombstones.entry(vmid).or_insert(false);
+        self.vm_tombstones
+            .entry(vmid)
+            .or_insert(VmTombstone::Deleted);
         Self::remove_vm_state(
             vmid,
             &mut self.vm_manifests,

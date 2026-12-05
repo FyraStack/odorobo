@@ -238,12 +238,8 @@ impl VMInstance {
                 .await
                 .map_err(ChApiError::from)
                 .wrap_err(eyre!("Failed to prepare VM for migration {}", vm_id))?;
-            // mark success before returning, since actor shutdown can race the
-            // completion notification and we don't want it rolling back the guest's CID
             succeeded.store(true, Ordering::SeqCst);
             info!(vm_id, "Migration receiver completed successfully");
-            // we're the destination VMM, so we own the running guest now and
-            // have to stay alive after a successful receive
             Ok(())
         });
 
@@ -456,7 +452,6 @@ impl VMInstance {
         ))
     }
 
-    /// ask for shutdown without removing resources the VMM is still using
     pub async fn stop(&self) -> Result<()> {
         self.stop_with_timeouts(
             std::time::Duration::from_secs(10),
@@ -499,8 +494,6 @@ impl VMInstance {
             Ok(())
         });
 
-        // try shutting down the VMM even if a hook or guest shutdown failed, but
-        // don't let a hung API stop the caller from killing it
         if matches!(
             tokio::time::timeout(vmm_timeout, self.conn().shutdown_vmm()).await,
             Ok(Ok(()))
@@ -515,14 +508,10 @@ impl VMInstance {
         stop_result
     }
 
-    /// gracefully shut down the VM and VMM, make sure it exited, then clean up runtime state
     pub async fn destroy(&mut self) -> Result<()> {
         let stop_result = self.stop().await;
         if let Some(mut child) = self.child_process.take() {
             trace!("VMM stopped... checking child process");
-            // start_kill can fail if the process already exited, that's fine.
-            // wait() is the real check, and it has to succeed before callers can
-            // release leases
             _ = child.start_kill();
             child.wait().await.map_err(UnconfirmedProcessExit)?;
         }
@@ -532,10 +521,8 @@ impl VMInstance {
         cleanup_result
     }
 
-    /// remove resources, but only once the owner has confirmed the VMM process exited
     pub async fn cleanup_after_stop(&mut self) -> Result<()> {
         let vm_config = self.vm_config.clone().unwrap_or_default();
-        // still tear down storage/network if a hook fails, or we'd leak them
         let hook_result = self.hook_manager.after_stop(self.vm_id(), &vm_config).await;
         let purge_result = self.purge_instance_data();
         match (hook_result, purge_result) {
@@ -554,8 +541,6 @@ impl VMInstance {
     }
 
     fn purge_instance_data_at(&mut self, runtime_dir: &Path) -> Result<()> {
-        // keep the original config and runtime files until all cleanup succeeds.
-        // A failed teardown might still need its disk IDs/paths on a later retry
         let mut vm_config = self.vm_config.clone().unwrap_or_default();
         self.transformer.teardown(self.vm_id(), &mut vm_config)?;
         remove_runtime_directory(runtime_dir, self.vm_id())?;
@@ -620,8 +605,6 @@ impl VMInstance {
     /// allowing for live migration of the VM.
     pub async fn prep_config(&mut self, mut config: models::VmConfig) -> Result<()> {
         info!(vm_id = self.vm_id(), "Preparing VM config for migration");
-        // keep even partial transforms so teardown can release everything that
-        // got provisioned before the error
         let transform_result = self.transformer.transform(self.vm_id(), &mut config);
         self.vm_config = Some(config.clone());
         transform_result.wrap_err(eyre!(
@@ -685,8 +668,6 @@ fn startup_failure_error(startup_error: Report, cleanup_result: Result<()>) -> R
     match cleanup_result {
         Ok(()) => startup_error,
         Err(cleanup_error) => {
-            // keep the original report in the chain so an unconfirmed process exit
-            // stays downcastable and callers can't release its lease
             if cleanup_error
                 .downcast_ref::<UnconfirmedProcessExit>()
                 .is_some()
@@ -703,8 +684,6 @@ fn startup_failure_error(startup_error: Report, cleanup_result: Result<()>) -> R
 }
 
 fn remove_runtime_directory(runtime_dir: &Path, vmid: &str) -> Result<()> {
-    // don't use exists(), a metadata error there would turn failed credential
-    // cleanup into success. Only an already-missing directory is fine
     match fs::remove_dir_all(runtime_dir) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -771,8 +750,6 @@ mod tests {
     fn startup_and_runtime_cleanup_failure_preserves_error_marker_and_config() {
         let runtime_path =
             std::env::temp_dir().join(format!("odorobo-cleanup-failure-{}", Ulid::generate()));
-        // a file where the runtime directory should be makes remove_dir_all fail
-        // reliably without relying on permissions (tests might run as root)
         std::fs::write(&runtime_path, "cloud-init credentials").unwrap();
         let mut instance = VMInstance::new(
             &Ulid::generate().to_string(),

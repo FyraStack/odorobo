@@ -162,9 +162,6 @@ pub struct ProductionBehaviour {
 // based on:
 // https://github.com/tqwewe/kameo/blob/main/examples/custom_swarm.rs
 // https://docs.page/tqwewe/kameo/distributed-actors/custom-swarm-configuration
-/// load this node's libp2p identity, or make and save one on first start.
-/// The scheduler tracks which node has to clean up a VM by peer ID, so a new
-/// identity on every restart would leave it waiting on a peer that's gone
 fn load_or_create_identity(path: &Path) -> Result<Keypair> {
     match fs::read(path) {
         Ok(bytes) => {
@@ -184,7 +181,6 @@ fn load_or_create_identity(path: &Path) -> Result<Keypair> {
         .parent()
         .ok_or_else(|| eyre!("libp2p key path {} has no parent", path.display()))?;
     fs::create_dir_all(parent).wrap_err("failed to create libp2p key directory")?;
-    // write to a temp file and rename it in, so a crash can't leave a half-written key
     let temp_path = path.with_extension(format!("tmp-{}", std::process::id()));
     let mut file = OpenOptions::new()
         .create(true)

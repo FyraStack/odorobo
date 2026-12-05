@@ -1,5 +1,3 @@
-//! persistent, node-local virtio-vsock guest CID allocation
-
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     fs::{self, File, OpenOptions},
@@ -31,20 +29,11 @@ pub struct VsockCidAllocator {
     sync_fault: Option<RegistrySyncFault>,
 }
 
-/// a registry update went through, but we couldn't confirm it'll survive a crash
-///
-/// the rename worked but syncing the directory failed, so callers can't treat
-/// the registry as unchanged. For a failed reservation made before we spawn a
-/// VMM, the caller can safely hang on to its confirmed-exit cleanup state.
-/// Normal validation or pre-publish errors don't give that guarantee, since
-/// they might be about someone else's existing lease
 #[derive(Debug, thiserror::Error)]
 #[error("failed to sync vsock CID registry directory after publishing update: {source}")]
 pub struct PublishedRegistryUpdate {
     #[source]
     pub source: std::io::Error,
-    /// set for a reservation even if the directory sync failed after the rename.
-    /// Only this token can show that reservation's process exited
     pub reservation_token: Option<VsockLeaseToken>,
 }
 
@@ -59,7 +48,6 @@ enum RegistrySyncFault {
     Directory,
 }
 
-/// opaque ID for a single reservation, separate from the VM ID and CID reuse
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct VsockLeaseToken(Ulid);
 
@@ -78,8 +66,6 @@ struct Registry {
     assignments: BTreeMap<String, u32>,
     #[serde(default)]
     process_exited: BTreeSet<String>,
-    /// old registries don't have tokens, so those leases only get released once
-    /// there's a stopped record on disk. Every new reservation gets a fresh token
     #[serde(default)]
     lease_tokens: BTreeMap<String, VsockLeaseToken>,
 }
@@ -117,10 +103,6 @@ impl VsockCidAllocator {
         Self::new(path)
     }
 
-    /// reserve a CID and keep enough info to undo it if VM startup fails. CIDs
-    /// 0-2 and `u32::MAX` are reserved by the transport. If the error has a
-    /// [`PublishedRegistryUpdate`] in it, this reservation did get written, and
-    /// the error carries its token
     pub fn reserve_with_previous(
         &self,
         vmid: Ulid,
@@ -176,8 +158,6 @@ impl VsockCidAllocator {
         })
     }
 
-    /// put the old assignment back after a failed startup, but only if the
-    /// registry still has the reservation we made
     pub fn rollback(&self, vmid: Ulid, reservation: VsockCidReservation) -> Result<()> {
         self.with_registry(|registry| {
             let vmid = vmid.to_string();
@@ -195,8 +175,6 @@ impl VsockCidAllocator {
                     ));
                 }
                 registry.assignments.insert(vmid.clone(), previous_cid);
-                // keep this reservation's token. Restoring the stopped CID
-                // shouldn't let an older token act on the lease again
                 if reservation.previous_process_exited {
                     registry.process_exited.insert(vmid);
                 } else {
@@ -209,8 +187,6 @@ impl VsockCidAllocator {
         })
     }
 
-    /// a new VM without vsock still can't skip past an older active lease. This
-    /// only reads the registry, it never takes ownership or marks anything exited
     pub fn ensure_no_active_lease(&self, vmid: Ulid) -> Result<()> {
         let registry = self.read_registry()?;
         let key = vmid.to_string();
@@ -220,8 +196,6 @@ impl VsockCidAllocator {
         Ok(())
     }
 
-    /// mark exit only for the exact reservation this VMM owns. A stale token
-    /// can't mark a newer run of the same VM as exited
     pub fn mark_process_exited_owned(&self, vmid: Ulid, token: VsockLeaseToken) -> Result<()> {
         if !self.registry_path.try_exists()? {
             return Ok(());
@@ -235,8 +209,6 @@ impl VsockCidAllocator {
         })
     }
 
-    /// release after a confirmed exit, under the same registry lock as removal.
-    /// Don't fall back to `release_stopped` if the token doesn't match
     pub fn release_owned(&self, vmid: Ulid, token: VsockLeaseToken) -> Result<()> {
         if !self.registry_path.try_exists()? {
             return Ok(());
@@ -250,10 +222,8 @@ impl VsockCidAllocator {
         })
     }
 
-    /// unguarded helpers, only for the old allocator tests. Real callers need a
-    /// token or a stopped record on disk
     #[cfg(test)]
-    pub fn mark_process_exited(&self, vmid: Ulid) -> Result<()> {
+    fn mark_process_exited_unguarded(&self, vmid: Ulid) -> Result<()> {
         if !self.registry_path.try_exists()? {
             return Ok(());
         }
@@ -267,7 +237,7 @@ impl VsockCidAllocator {
     }
 
     #[cfg(test)]
-    pub fn release(&self, vmid: Ulid) -> Result<()> {
+    fn release_unguarded(&self, vmid: Ulid) -> Result<()> {
         if !self.registry_path.try_exists()? {
             return Ok(());
         }
@@ -278,9 +248,6 @@ impl VsockCidAllocator {
         })
     }
 
-    /// release a lease on disk, but only if the VM actor already recorded a
-    /// confirmed process exit. Returns whether there was a lease, so callers can
-    /// use `false` to tell an untracked VM apart from one we actually released
     pub fn release_stopped(&self, vmid: Ulid) -> Result<bool> {
         if !self.registry_path.try_exists()? {
             return Ok(false);
@@ -328,8 +295,6 @@ impl VsockCidAllocator {
         let mut registry = self.read_registry()?;
         let result = update(&mut registry)?;
         self.write_registry(&registry, reservation_token)?;
-        // just drop the file to unlock. An explicit unlock can fail, and then an
-        // update that already went through would come back as an error
         drop(lock);
         Ok(result)
     }
@@ -407,7 +372,6 @@ impl VsockCidAllocator {
         result
     }
 
-    // the allocator only carries per-instance fault injection in test builds
     #[cfg_attr(not(test), allow(clippy::unused_self))]
     fn sync_temporary_registry(&self, file: &File) -> std::io::Result<()> {
         #[cfg(test)]
@@ -459,7 +423,7 @@ mod tests {
             FIRST_GUEST_CID + 1
         );
 
-        allocator.mark_process_exited(first).unwrap();
+        allocator.mark_process_exited_unguarded(first).unwrap();
         let reopened = VsockCidAllocator::new(allocator.registry_path);
         assert_eq!(reserve(&reopened, first, None).unwrap(), FIRST_GUEST_CID);
         std::fs::remove_dir_all(directory).unwrap();
@@ -472,7 +436,7 @@ mod tests {
         let second = Ulid::generate();
         assert_eq!(reserve(&allocator, first, Some(42)).unwrap(), 42);
         drop(reserve(&allocator, first, Some(42)).unwrap_err());
-        allocator.mark_process_exited(first).unwrap();
+        allocator.mark_process_exited_unguarded(first).unwrap();
         assert_eq!(reserve(&allocator, first, Some(42)).unwrap(), 42);
         drop(reserve(&allocator, second, Some(42)).unwrap_err());
         drop(reserve(&allocator, second, Some(2)).unwrap_err());
@@ -485,7 +449,7 @@ mod tests {
         let first = Ulid::generate();
         let second = Ulid::generate();
         assert_eq!(reserve(&allocator, first, None).unwrap(), FIRST_GUEST_CID);
-        allocator.release(first).unwrap();
+        allocator.release_unguarded(first).unwrap();
         assert_eq!(reserve(&allocator, second, None).unwrap(), FIRST_GUEST_CID);
         std::fs::remove_dir_all(directory).unwrap();
     }
@@ -497,7 +461,7 @@ mod tests {
         assert_eq!(reserve(&allocator, vmid, None).unwrap(), FIRST_GUEST_CID);
         drop(allocator.release_stopped(vmid).unwrap_err());
 
-        allocator.mark_process_exited(vmid).unwrap();
+        allocator.mark_process_exited_unguarded(vmid).unwrap();
         let retry = allocator.reserve_with_previous(vmid, None).unwrap();
         drop(allocator.release_stopped(vmid).unwrap_err());
         allocator.rollback(vmid, retry).unwrap();
@@ -518,14 +482,13 @@ mod tests {
         );
 
         let previous = allocator.reserve_with_previous(vmid, Some(42)).unwrap();
-        allocator.mark_process_exited(vmid).unwrap();
+        allocator.mark_process_exited_unguarded(vmid).unwrap();
         let replacement = allocator.reserve_with_previous(vmid, Some(43)).unwrap();
         assert_eq!(replacement.previous_cid, Some(42));
         allocator.rollback(vmid, replacement).unwrap();
         let restored = allocator.reserve_with_previous(vmid, None).unwrap();
         assert_eq!(restored.cid, 42);
         allocator.rollback(vmid, restored).unwrap();
-        // restoring an earlier CID doesn't make the earlier token valid again
         drop(allocator.rollback(vmid, previous).unwrap_err());
         std::fs::remove_dir_all(directory).unwrap();
     }
@@ -556,8 +519,6 @@ mod tests {
             .expect("published reservation carries ownership");
         assert_eq!(registry.lease_tokens.get(&vmid.to_string()), Some(&token));
 
-        // the failed write let go of its lock. A fresh allocator sees an active
-        // lease and can only clean it up once exit is confirmed (nothing spawned)
         let reopened = VsockCidAllocator::new(allocator.registry_path);
         let error = reopened.release_stopped(vmid).unwrap_err();
         assert!(error.downcast_ref::<PublishedRegistryUpdate>().is_none());
@@ -572,7 +533,7 @@ mod tests {
         let (mut allocator, directory) = allocator();
         let vmid = Ulid::generate();
         reserve(&allocator, vmid, Some(42)).unwrap();
-        allocator.mark_process_exited(vmid).unwrap();
+        allocator.mark_process_exited_unguarded(vmid).unwrap();
         allocator.sync_fault = Some(RegistrySyncFault::Directory);
 
         let error = allocator.reserve_with_previous(vmid, Some(43)).unwrap_err();
@@ -596,7 +557,7 @@ mod tests {
         let (mut allocator, directory) = allocator();
         let vmid = Ulid::generate();
         reserve(&allocator, vmid, Some(42)).unwrap();
-        allocator.mark_process_exited(vmid).unwrap();
+        allocator.mark_process_exited_unguarded(vmid).unwrap();
         let previous_contents = fs::read(&allocator.registry_path).unwrap();
         allocator.sync_fault = Some(RegistrySyncFault::TemporaryFile);
 
@@ -619,7 +580,7 @@ mod tests {
         let stopped = Ulid::generate();
         reserve(&allocator, active, Some(42)).unwrap();
         reserve(&allocator, stopped, Some(43)).unwrap();
-        allocator.mark_process_exited(stopped).unwrap();
+        allocator.mark_process_exited_unguarded(stopped).unwrap();
         let previous_contents = fs::read(&allocator.registry_path).unwrap();
         allocator.sync_fault = Some(RegistrySyncFault::Directory);
 
@@ -648,8 +609,8 @@ mod tests {
     fn cleanup_without_a_registry_does_not_create_runtime_state() {
         let (allocator, directory) = allocator();
         let vmid = Ulid::generate();
-        allocator.mark_process_exited(vmid).unwrap();
-        allocator.release(vmid).unwrap();
+        allocator.mark_process_exited_unguarded(vmid).unwrap();
+        allocator.release_unguarded(vmid).unwrap();
         assert!(!allocator.release_stopped(vmid).unwrap());
         assert!(!directory.exists());
     }
@@ -675,8 +636,6 @@ mod tests {
         assert_eq!(fs::read(&allocator.registry_path).unwrap(), before);
         drop(allocator.release_stopped(vmid).unwrap_err());
 
-        // marking a new exit doesn't let an older token delete the lease, even if
-        // a retry already managed to mark its own exit
         allocator
             .mark_process_exited_owned(vmid, second.token)
             .unwrap();
@@ -746,7 +705,6 @@ mod tests {
         drop(allocator.release_stopped(vmid).unwrap_err());
         allocator.rollback(vmid, reservation).unwrap();
         assert!(allocator.release_stopped(vmid).unwrap());
-        // the legacy stopped record can also be deleted without a reservation
         fs::write(
             &allocator.registry_path,
             serde_json::to_vec(&stopped).unwrap(),

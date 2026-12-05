@@ -21,7 +21,6 @@ mod rbd;
 enum StorageOwnership {
     Owned,
     Borrowed,
-    // showing up after a failed command doesn't tell us who actually created it
     Uncertain(String),
 }
 
@@ -39,9 +38,6 @@ impl StorageOwnership {
     }
 }
 
-/// keeps "we know we own this" separate from "the command did something weird".
-/// We only auto-release stuff we know we own. Anything uncertain gets quarantined
-/// along with its VM lease until someone fixes it up by hand
 pub struct StorageAcquisition {
     ownership: StorageOwnership,
     error: Option<Report>,
@@ -62,8 +58,6 @@ impl StorageAcquisition {
         }
     }
 
-    /// setup failed after we already knew we owned the resource (not just because
-    /// something showed up after a failed map/login command)
     pub const fn partial(error: Report) -> Self {
         Self {
             ownership: StorageOwnership::Owned,
@@ -78,11 +72,8 @@ impl StorageAcquisition {
         }
     }
 
-    /// a command that failed (or that we couldn't wait on) might've still created the
-    /// resource, or raced someone else creating it. We only drop the lease if we know
-    /// for sure it's not there
-    fn after_failed_command(error: Report, exists: Result<bool>) -> Result<Self> {
-        match exists {
+    fn after_failed_command(error: Report, exists_after_failure: Result<bool>) -> Result<Self> {
+        match exists_after_failure {
             Ok(false) => Err(error),
             Ok(true) => Ok(Self::uncertain(error)),
             Err(check_error) => Ok(Self::uncertain(error.wrap_err(format!(
@@ -92,12 +83,9 @@ impl StorageAcquisition {
     }
 }
 
-/// a release command we spawned but don't know if it finished. The daemon/kernel
-/// side of it could still land after a retry thinks the resource is gone. This is
-/// on purpose separate from a command that exited nonzero (that one's retryable)
 #[derive(Debug, thiserror::Error)]
 #[error("Storage release outcome is uncertain: {0:#}")]
-#[allow(clippy::redundant_pub_crate)] // shared with the sibling backends on purpose
+#[allow(clippy::redundant_pub_crate)]
 pub(crate) struct StorageReleaseUncertain(Report);
 
 #[allow(clippy::redundant_pub_crate)]
@@ -105,18 +93,10 @@ pub(crate) fn uncertain_release(error: Report) -> Report {
     StorageReleaseUncertain(error).into()
 }
 
-/// a storage backend. Acquiring is separate from resolving the path so we still
-/// own the resource even if finding the device fails later. If acquire returns an
-/// error, there's nothing to track. Use `StorageAcquisition::partial` when we know
-/// we own something but setup failed, or `uncertain` when we can't tell
 #[async_trait]
 pub trait StorageDriver: Send + Sync {
     fn scheme(&self) -> &'static str;
 
-    /// normalize the connection identity before acquiring and keep it around for
-    /// release. Every alias we accept has to map to the same key, including the
-    /// key we reserved before acquiring. If the identity we discover is different,
-    /// refuse to borrow before doing anything, or return uncertain if we already did
     async fn canonical_uri(&self, uri: &Url) -> Result<Url> {
         let mut uri = uri.clone();
         uri.set_query(None);
@@ -124,27 +104,18 @@ pub trait StorageDriver: Send + Sync {
         Ok(uri)
     }
 
-    /// identity of the thing this backend releases. Not always a single disk, like
-    /// iSCSI logout drops the whole session along with all its LUNs
     fn resource_key(&self, uri: &Url) -> Result<String> {
         Ok(uri.to_string())
     }
 
     async fn acquire(&self, uri: &Url) -> Result<StorageAcquisition>;
 
-    /// finds a local path without acquiring anything else
     async fn resolve(&self, uri: &Url) -> Result<PathBuf>;
 
-    /// a failure that actually finished can be retried. If we spawned a command
-    /// and don't know if it finished, return `uncertain_release(error)` so a later
-    /// retry that sees nothing there can't hand it out again before a late detach
     async fn release(&self, uri: &Url) -> Result<()>;
 }
 
-// wait deadlines only limit how long the caller waits, not the backend future.
-// So block_in_place/Handle::block_on callers get control back without cancelling
-// a map/logout command whose subprocess or daemon might still be doing stuff
-const OPERATION_WAIT: Duration = Duration::from_secs(30);
+const CALLER_WAIT_LIMIT: Duration = Duration::from_secs(30);
 
 struct Operation<T: Clone> {
     result: watch::Sender<Option<std::result::Result<T, String>>>,
@@ -158,7 +129,6 @@ impl<T: Clone + Send + Sync> Operation<T> {
     }
 
     fn complete(&self, result: Result<T>) {
-        // keep the result around even if every caller already gave up waiting
         self.result
             .send_replace(Some(result.map_err(|error| format!("{error:#}"))));
     }
@@ -195,8 +165,18 @@ enum ResourceState {
     Ready,
     AcquisitionFailed(String),
     Releasing(Arc<Operation<()>>),
-    // a finished failure can be retried by cleanup, but nobody new gets to borrow it
     ReleaseFailed(String),
+}
+
+impl ResourceState {
+    fn after_acquisition(ownership: &StorageOwnership, error: Option<&Report>) -> Self {
+        match (ownership, error) {
+            (StorageOwnership::Uncertain(_), _) | (_, None) => Self::Ready,
+            (_, Some(partial_setup_error)) => {
+                Self::AcquisitionFailed(format!("{partial_setup_error:#}"))
+            }
+        }
+    }
 }
 
 struct Resource {
@@ -211,8 +191,6 @@ struct Resource {
 struct StorageRegistry {
     resources: HashMap<String, Resource>,
     leases: HashMap<String, Vec<String>>,
-    // claim the VM before we even do the canonical lookup. Otherwise cleanup could
-    // say it's done while a detached lookup goes on to acquire something after
     resolving: HashMap<String, Vec<Arc<Operation<PathBuf>>>>,
     cleaning: HashMap<String, Arc<Operation<()>>>,
 }
@@ -230,30 +208,23 @@ impl StorageRegistry {
     }
 }
 
-// each VM gets its own transform chain. The registry lock is only held for quick
-// bookkeeping. The per-key operation states are what keep external work in order.
-// Spawned tasks keep going even if the waiter gets cancelled or the transformer is
-// dropped. Same as before, if the agent restarts someone has to reconcile all of
-// its storage by hand
-fn shared_registry() -> Arc<Mutex<StorageRegistry>> {
+fn process_wide_registry() -> Arc<Mutex<StorageRegistry>> {
     static REGISTRY: OnceLock<Arc<Mutex<StorageRegistry>>> = OnceLock::new();
     Arc::clone(REGISTRY.get_or_init(Arc::default))
 }
 
-/// resolves disk URIs and only tracks resources each VM actually acquired. The URIs
-/// in the config just describe the disk, they don't mean we own anything
 pub struct StorageDriverTransformer {
     backends: Vec<Arc<dyn StorageDriver>>,
     registry: Arc<Mutex<StorageRegistry>>,
-    operation_wait: Duration,
+    caller_wait_limit: Duration,
 }
 
 impl StorageDriverTransformer {
     pub fn new() -> Self {
         Self {
             backends: vec![],
-            registry: shared_registry(),
-            operation_wait: OPERATION_WAIT,
+            registry: process_wide_registry(),
+            caller_wait_limit: CALLER_WAIT_LIMIT,
         }
     }
 
@@ -289,8 +260,6 @@ impl StorageDriverTransformer {
         let uri = uri.clone();
         let backend = Arc::clone(backend);
         let owned_operation = Arc::clone(&operation);
-        // reserve and spawn with no await in between, so cancelling can't leave a
-        // VM reservation behind with no worker to finish it
         tokio::spawn(async move {
             let result = AssertUnwindSafe(Self::resolve_owned(
                 Arc::clone(&registry_owner),
@@ -312,7 +281,7 @@ impl StorageDriverTransformer {
             drop(registry);
         });
         drop(registry);
-        operation.wait_bounded(self.operation_wait).await
+        operation.wait_bounded(self.caller_wait_limit).await
     }
 
     async fn resolve_owned(
@@ -372,13 +341,11 @@ impl StorageDriverTransformer {
                     state: ResourceState::Acquiring(Arc::clone(&operation)),
                 },
             );
-            // take the resource lease before we call acquire, since that can go wrong
             ledger
                 .leases
                 .entry(vmid.to_owned())
                 .or_default()
                 .push(key.clone());
-            // this only spawns, there's no await before the worker owns the lease
             Self::spawn_acquisition(
                 Arc::clone(&registry),
                 vmid.to_owned(),
@@ -389,7 +356,6 @@ impl StorageDriverTransformer {
             );
             drop(ledger);
             operation.wait().await?;
-            // we already took the first reference before acquire, don't add it again
             break;
         }
         backend.resolve(&uri).await
@@ -424,21 +390,11 @@ impl StorageDriverTransformer {
                         .get_mut(&key)
                         .expect("in-flight acquisition retains its resource");
                     resource.ownership = acquisition.ownership;
-                    // uncertain ownership keeps its own manual recovery error.
-                    // Partial ownership we know about can be cleaned up, not shared
-                    resource.state = if matches!(resource.ownership, StorageOwnership::Uncertain(_))
-                    {
-                        ResourceState::Ready
-                    } else if let Some(error) = &error {
-                        ResourceState::AcquisitionFailed(format!("{error:#}"))
-                    } else {
-                        ResourceState::Ready
-                    };
+                    resource.state =
+                        ResourceState::after_acquisition(&resource.ownership, error.as_ref());
                     error.map_or(Ok(()), Err)
                 }
                 Err(error) => {
-                    // backends only return Err when the resource definitely
-                    // isn't there. If they can't tell, they return uncertain
                     ledger.resources.remove(&key);
                     ledger.remove_lease(&vmid, &key);
                     Err(error)
@@ -449,10 +405,6 @@ impl StorageDriverTransformer {
         });
     }
 
-    /// releases only this VM's leases, once we know the process exited. If the
-    /// caller is cancelled or times out, cleanup keeps running and the VM can't be
-    /// reused yet. We never release pre-existing or uncertain mappings. Failures keep
-    /// their leases so they can be retried, even from a fresh default transformer
     pub async fn release_vm(&self, vmid: &str) -> Result<()> {
         let mut registry = self.registry.lock().await;
         let operation = if let Some(operation) = registry.cleaning.get(vmid) {
@@ -471,8 +423,6 @@ impl StorageDriverTransformer {
             let owned_operation = Arc::clone(&operation);
             tokio::spawn(async move {
                 let result = AssertUnwindSafe(async {
-                    // any lookup/acquire/resolve that outlived transform has to finish
-                    // before cleanup can clear the VM's quarantine/ownership
                     for operation in pending {
                         drop(operation.wait().await);
                     }
@@ -489,7 +439,7 @@ impl StorageDriverTransformer {
             operation
         };
         drop(registry);
-        operation.wait_bounded(self.operation_wait).await
+        operation.wait_bounded(self.caller_wait_limit).await
     }
 
     async fn release_owned(registry: Arc<Mutex<StorageRegistry>>, vmid: &str) -> Result<()> {
@@ -528,8 +478,6 @@ impl StorageDriverTransformer {
         {
             let operation = Arc::clone(operation);
             drop(ledger);
-            // the task that owns this updates the lease and refcount all at once.
-            // Since VM cleanup is serialized, this is usually just waiting on a release
             return operation.wait().await;
         }
         if let Some(error) = resource.ownership.uncertainty_error(key) {
@@ -659,8 +607,6 @@ mod tests {
             match uri.path() {
                 "/fail-acquire" => Err(eyre!("acquisition failed without resources")),
                 "/partial" => Ok(StorageAcquisition::partial(eyre!("partial acquisition"))),
-                // fake failed-command races: it wasn't there before we ran the
-                // command, but then it showed up or the follow-up check failed
                 "/uncertain" => StorageAcquisition::after_failed_command(
                     eyre!("map/login failed while an external resource appeared"),
                     Ok(true),
@@ -776,7 +722,6 @@ mod tests {
             {
                 gate.block().await;
             }
-            // record the side effect after the caller might've already cancelled
             self.0.acquisitions.lock().unwrap().push(uri.to_string());
             if self.0.uncertain_acquire {
                 Ok(StorageAcquisition::uncertain(eyre!(
@@ -820,7 +765,7 @@ mod tests {
     fn controlled(state: Arc<ControlledState>, wait: Duration) -> Arc<StorageDriverTransformer> {
         let mut transform = StorageDriverTransformer::new().with_backend(ControlledStorage(state));
         transform.registry = Arc::default();
-        transform.operation_wait = wait;
+        transform.caller_wait_limit = wait;
         Arc::new(transform)
     }
 
@@ -909,7 +854,7 @@ mod tests {
             2
         );
         transform.release_vm("owner").await.unwrap();
-        assert_eq!(state.releases.lock().unwrap().len(), 1); // B only
+        assert_eq!(state.releases.lock().unwrap().len(), 1);
         transform.release_vm("borrower").await.unwrap();
         transform.release_vm("borrower").await.unwrap();
         assert_eq!(
@@ -975,7 +920,7 @@ mod tests {
             ["controlled://storage/b", "controlled://storage/a"]
         );
         controlled_resolve(&transform, "new-vm", "a").await.unwrap();
-        assert_eq!(state.acquisitions.lock().unwrap().len(), 3); // fresh acquisition, after release
+        assert_eq!(state.acquisitions.lock().unwrap().len(), 3);
         gate.finish();
         transform.release_vm("new-vm").await.unwrap();
     }
@@ -1091,7 +1036,7 @@ mod tests {
         assert!(error.to_string().contains("late unmap outcome unknown"));
         let retry = StorageDriverTransformer {
             registry,
-            operation_wait: Duration::from_secs(1),
+            caller_wait_limit: Duration::from_secs(1),
             ..StorageDriverTransformer::default()
         };
         for _ in 0..2 {
@@ -1291,7 +1236,6 @@ mod tests {
                 error.to_string().contains("partial acquisition")
                     || error.to_string().contains("device discovery failed")
             );
-            // teardown doesn't care about the half-transformed config
             transform
                 .teardown("failed", &mut VmConfig::default())
                 .unwrap();
@@ -1340,7 +1284,6 @@ mod tests {
             assert!(error.to_string().contains("Manual recovery required"));
             let error = owner.teardown("failed", &mut owner_config).unwrap_err();
             assert!(error.to_string().contains(reason));
-            // stuff we know we own still gets cleaned up, uncertain stuff never detaches
             assert_eq!(state.lock().unwrap().releases, ["mock://quarantine/owned"]);
             drop(owner);
 
@@ -1355,7 +1298,6 @@ mod tests {
                         .contains("automatic detach and reuse are blocked")
                 );
             }
-            // a rejected VM has no lease to release and can't clear the quarantine
             next.teardown("another-vm", &mut VmConfig::default())
                 .unwrap();
             let error = next
@@ -1421,7 +1363,6 @@ mod tests {
             registry.leases[&vmid].as_slice(),
             std::slice::from_ref(&uri)
         );
-        // only the test resets this key. Production never clears uncertainty
         registry.resources.remove(&uri);
         registry.leases.remove(&vmid);
     }
@@ -1466,8 +1407,6 @@ mod tests {
             registry: Arc::clone(&state.lock().unwrap().registry),
             ..StorageDriverTransformer::default()
         };
-        // even the default transformer, with no mock backend registered, can
-        // release using the stored backend after the original one is dropped
         retry.teardown("vm", &mut VmConfig::default()).unwrap();
         assert_eq!(
             state.lock().unwrap().releases,

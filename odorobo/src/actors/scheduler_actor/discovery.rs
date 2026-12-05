@@ -16,7 +16,7 @@ use crate::utils::actor_names::{AGENT, VM};
 use super::{
     AgentActorDiscovered, AgentUpdated, AgentUpdaterStopped, CachedActorKind, CachedAgentActor,
     CachedVMActor, ReconcileVmPlacements, SchedulerActor, VmActorDiscovered, VmDeleteOwner,
-    VmUpdated, VmUpdaterStopped,
+    VmTombstone, VmUpdated, VmUpdaterStopped,
 };
 
 impl SchedulerActor {
@@ -261,9 +261,7 @@ impl Message<VmUpdated> for SchedulerActor {
 
     async fn handle(&mut self, msg: VmUpdated, _ctx: &mut Context<Self, Self::Reply>) {
         let vmid = msg.data.vmid;
-        // if a delete is still pending, late discovery should still tell us about a
-        // cleanup owner we didn't know about, but shouldn't bring back placement intent
-        if self.vm_tombstones.get(&vmid) != Some(&false)
+        if self.vm_tombstones.get(&vmid) != Some(&VmTombstone::Deleted)
             || self.vm_delete_targets.contains_key(&vmid)
         {
             self.remember_vm_delete_owner(vmid, VmDeleteOwner::vm(msg.actor_ref.id()));
@@ -275,10 +273,6 @@ impl Message<VmUpdated> for SchedulerActor {
         self.vm_actorid_ulid_map.insert(actor_id, vmid);
         if let Some(manifest) = msg.data.config {
             self.vm_effective_manifests.insert(vmid, manifest.clone());
-            // if we only found this manifest after the scheduler started, it's the
-            // only intent we've got. Otherwise keep the original request. Effective
-            // values like an agent-assigned vsock CID are node-local and shouldn't
-            // turn into hard requirements during failover
             self.vm_manifests.entry(vmid).or_insert(manifest);
             Self::reconcile_discovered_vm(
                 vmid,
@@ -311,8 +305,6 @@ impl Message<AgentUpdated> for SchedulerActor {
     type Reply = ();
 
     async fn handle(&mut self, msg: AgentUpdated, _ctx: &mut Context<Self, Self::Reply>) {
-        // only accepted snapshots/additions count as owning the VM. A removal
-        // doesn't tell us anything about a stopped node-local CID lease
         let observed = match &msg.update {
             AgentStatusUpdate::Full { revision, status }
                 if self
@@ -336,7 +328,7 @@ impl Message<AgentUpdated> for SchedulerActor {
         if let Some(observed) = observed {
             self.remember_agent_ref(&msg.actor_ref);
             for vmid in observed {
-                if self.vm_tombstones.get(vmid) != Some(&false)
+                if self.vm_tombstones.get(vmid) != Some(&VmTombstone::Deleted)
                     || self.vm_delete_targets.contains_key(vmid)
                 {
                     self.remember_vm_delete_owner(*vmid, VmDeleteOwner::agent(msg.actor_id));

@@ -1,133 +1,122 @@
 # Guest provisioning and devices
 
-## Cloud-init / NoCloud
+## Cloud-init (NoCloud)
 
-For `desired.cloud_init`, Odorobo writes the supplied `user_data`, `meta_data`,
-and optional `vendor_data` files verbatim to a VFAT seed disk labelled
-`CIDATA`. Cloud Hypervisor receives that artifact as a read-only raw disk
-following the manifest's boot disks. It is created under the VM runtime
-directory and removed with that directory when the VM actor is stopped or
-deleted. The implementation follows the same NoCloud seed contract used by
-[`pi-vm`](https://github.com/TheHeroBrine422/pi-vm/blob/main/src/vm.rs) and its
-[`bake` command](https://github.com/TheHeroBrine422/pi-vm/blob/main/src/commands/bake.rs):
-the guest receives a read-only `CIDATA` device with `meta-data` and
-`user-data` (and, here, optional `vendor-data`). `pi-vm` currently packages
-those files as an ISO9660 image; Odorobo uses VFAT, another NoCloud-supported
-seed format.
+When `desired.cloud_init` is set, Odorobo writes `user_data`, `meta_data`, and
+optional `vendor_data` verbatim to a VFAT image labelled `CIDATA` and attaches
+it to Cloud Hypervisor as a read-only raw disk after the manifest's boot disks.
+The image lives in the VM runtime directory and is removed with it when the VM
+actor stops or is deleted. This is the same NoCloud seed layout that
+[`pi-vm`](https://github.com/TheHeroBrine422/pi-vm/blob/main/src/vm.rs) uses
+in its [`bake` command](https://github.com/TheHeroBrine422/pi-vm/blob/main/src/commands/bake.rs),
+except `pi-vm` builds an ISO9660 image.
 
-The guest image must include a working `cloud-init` installation with the
-NoCloud datasource enabled, and its kernel must support the virtual block
-device. Odorobo does not install cloud-init in the guest, rewrite or validate
-the supplied YAML, generate a separate `network-config`, or provide a metadata
-HTTP service. In particular, NoCloud metadata should include a stable,
-non-empty `instance-id`. cloud-init normally applies user-data on first boot;
-changing the manifest does not reset cloud-init's per-instance state. The
-driver does not depend on firmware serial-number/DMI fields, so using this
-seed disk does not require EDK2 or a particular firmware boot mode. A guest
-image without cloud-init/NoCloud support will simply not apply the seed.
+The guest image needs cloud-init with the NoCloud datasource enabled, and a
+kernel that can see the seed disk. Odorobo doesn't validate or rewrite the
+YAML, generate a `network-config`, or run a metadata service. Give `meta_data`
+a stable `instance-id`: cloud-init applies user-data once per instance, so
+editing the manifest won't re-run it. The seed disk doesn't depend on DMI
+serial numbers, so it works with any firmware.
 
-Cloud-init data may contain secrets. The seed image is created with private
-host permissions and attached read-only, but guest root can read it and host
-administrators can access the VM runtime directory. Keep credentials out of
-manifests and logs where possible; prefer short-lived credentials.
+The seed image is private on the host, but guest root can read it and host
+administrators can read the runtime directory. Prefer short-lived credentials
+in user-data, and keep them out of logs.
 
 ## Vsock
 
-`desired.vsock` creates a Cloud Hypervisor virtio-vsock device. The guest image
-needs a kernel with `VSOCKETS` and `VIRTIO_VSOCKETS` support and a guest-side
-service that uses `AF_VSOCK`; Odorobo does not install or run a guest agent.
-The Cloud Hypervisor `socket` value is a **host-side Unix socket used by
-Cloud Hypervisor to proxy vsock connections**, not a guest filesystem path or
-a guest TCP port. A host integration must connect to that socket and implement
-the service protocol expected by the guest. The commonly used host CID is 2;
-guest CID 0–2 and `u32::MAX` are reserved, and Odorobo allocates guest CIDs
-from 3 through 4294967294.
+`desired.vsock` adds a Cloud Hypervisor virtio-vsock device. The guest kernel
+needs `VSOCKETS` and `VIRTIO_VSOCKETS`, and a guest service has to listen on
+`AF_VSOCK`. Odorobo doesn't ship a guest agent. `socket` is a host-side Unix
+socket that Cloud Hypervisor proxies vsock connections through, not a path or
+port inside the guest. A host integration connects to it and speaks whatever
+protocol the guest service expects. The host is CID 2, guest CIDs 0–2 and
+`u32::MAX` are reserved, and Odorobo assigns guest CIDs from 3 through
+4294967294.
 
-When `guest_cid` is omitted, the agent allocates the first free CID and stores
-the assignment in a locked, atomically updated node-local registry. The
-default registry is `/var/lib/odorobo/vsock-cids.json`; set
-`ODOROBO_VSOCK_CID_REGISTRY` to change it. Successful assignments survive
-agent/VM shutdown and restart, and are released on explicit VM deletion;
-reservations from failed startup attempts are rolled back only after confirmed
-process exit. An active lease cannot be reused—even for the same VM ID—until
-exit is confirmed. Every reservation has a distinct persisted lease token;
-startup rollback, exit recording, and deletion retries use that token so one
-incarnation cannot release a newer incarnation's lease. After an unclean agent/host failure, stale active leases may
-need manual recovery rather than assuming the old VMM is gone. A requested CID is
-reserved if free; a conflict fails VM creation rather than silently assigning
-a different CID. `GetVMInfo` returns the effective VM manifest, including the
-allocated CID in `observed.vsock_guest_cid` and the desired socket path;
-automatic allocation leaves `desired.vsock.guest_cid` omitted.
+If `guest_cid` is omitted, the agent picks the lowest free CID and records it
+in a locked, atomically updated registry at `/var/lib/odorobo/vsock-cids.json`
+(override with `ODOROBO_VSOCK_CID_REGISTRY`). Assignments survive VM shutdown
+and agent restarts, and are released when the VM is deleted. A requested CID
+that's already taken fails VM creation instead of falling back to another one.
+`GetVMInfo` reports the effective CID in `observed.vsock_guest_cid` and leaves
+`desired.vsock.guest_cid` unset when the agent allocated it.
 
-The scheduler tracks which node must clean up a VM and its CID lease by libp2p
-peer ID. Each node therefore keeps a persistent identity key at
-`/var/lib/odorobo/peer-key` (`--peer-key-path` or `ODOROBO_PEER_KEY_PATH`), so
-a restarted agent can still confirm deletes for VMs it owned. Instances sharing
-a host need distinct key paths.
+Each reservation gets its own lease token. Startup rollback, exit recording,
+and delete retries all go through that token, so an old run can't release a
+newer run's lease. A lease stays active, even for the same VM ID, until the
+agent confirms the VMM exited, and failed startups only roll back after that
+confirmation. After an unclean agent or host crash, stale active leases need
+manual recovery.
 
-## Runtime and migration limits
+The scheduler tracks which node owns a VM's cleanup by libp2p peer ID, so each
+node keeps a persistent identity key at `/var/lib/odorobo/peer-key`
+(`--peer-key-path` or `ODOROBO_PEER_KEY_PATH`). This lets a restarted agent
+confirm deletes for VMs it owned. Agents sharing a host need different key
+paths.
 
-Deletion is acknowledged only after the known VM-owning agents confirm process
-exit and node-local cleanup. Missing owners keep deletion pending; retry after
-those agents become reachable. Cleanup ownership survives discovery-cache
-eviction in scheduler memory, but is not a durable cluster inventory across
-scheduler restarts. Keep node identities stable when recovering failed agents.
+## Deletion and storage cleanup
 
-Storage teardown releases only resources acquired by Odorobo. Shared mappings
-are reference-counted within the agent process; pre-existing external mappings
-are borrowed rather than detached. Failed releases retain process-local cleanup
-state and block ID reuse until an explicit delete retries successfully. This
-state does not survive an unclean agent restart; inspect and recover leftover
-host mappings manually rather than assuming they can safely be detached. A
-failed acquisition command cannot prove ownership of a mapping that appeared
-concurrently. Such ambiguous resources are quarantined and never automatically
-detached; they require manual reconciliation rather than a destructive retry.
-There is no automatic in-process reset for uncertain ownership: stop managed
-VMs and reconcile affected mappings/sessions with external users before
-restarting the agent to clear that process-local state. Restart alone is not
-proof that the old VMM exited or that storage can safely be detached.
+A delete is acknowledged only after every agent that owned the VM confirms the
+process exited and finished node-local cleanup. If an owner is unreachable, the
+delete stays pending until it comes back. The scheduler remembers owners
+through discovery-cache eviction but not across its own restarts, so keep node
+identities stable when recovering agents.
 
-Storage operations run as agent-owned tasks with bounded caller waits. A timeout
-or cancelled request does not abandon an in-flight map/logout: cleanup keeps
-its ownership record, and the same resource cannot be reused while release is
-pending. Unrelated resources are not serialized behind backend I/O. Ambiguous
-release outcomes also require manual reconciliation; an apparently absent device
-is not sufficient if a timed-out daemon operation might still complete later.
+Storage teardown only releases what Odorobo acquired. Shared mappings are
+reference-counted within the agent, and mappings that already existed are
+borrowed, never detached. A failed release keeps its cleanup state and blocks
+reuse of that ID until a delete retry succeeds. That state lives in agent
+memory, so after an unclean agent restart, leftover host mappings have to be
+reconciled by hand.
 
-The seed builder caps images at 64 MiB, but this is not the distributed API
-payload limit: actor requests are limited to 1 MiB (including the serialized
-manifest), and HTTP JSON bodies to 2 MiB. Keep snippets well below 1 MiB.
+Storage commands run as agent-owned tasks. A caller timing out or getting
+cancelled doesn't abort an in-flight map or logout, and the resource stays
+reserved until the release finishes. Unrelated resources don't wait on each
+other's backend I/O.
 
-Live vsock migration must provide the source guest CID; the destination reserves
-that exact CID or rejects a collision. It must never allocate a substitute for
-the device CID restored by the migration stream.
+Some outcomes are ambiguous: a map or login command fails but the resource
+shows up anyway, or a release times out and the daemon might still finish it
+later. Odorobo quarantines these and never detaches them automatically, and a
+missing device doesn't count as proof. To clear quarantine, stop the affected
+VMs, reconcile the mappings and sessions with any other users, then restart the
+agent. A restart alone doesn't prove the old VMM exited or that storage is safe
+to detach.
 
-Cloud Hypervisor's receive API restores source-side device paths and currently
-provides no destination-config override. Node-specific disk mappings and runtime
-paths must therefore match across hosts; Odorobo's preparation transforms alone
-do not rewrite the incoming stream. Live migration of cloud-init-enabled VMs is
-rejected until a verified destination seed-path contract is implemented. This
-restriction does not apply to importing resolved provisioning snippets into a
-new VM.
+## Payload limits
 
-## Proxmox migration mapping
+The seed builder caps images at 64 MiB, but actor requests are limited to
+1 MiB (including the rest of the manifest) and HTTP JSON bodies to 2 MiB. Keep
+cloud-init snippets well under 1 MiB.
 
-The manifest is not a Proxmox compatibility format, and this repository does
-not currently contain a Proxmox importer. A migration tool should translate
-the *resolved Proxmox cloud-init inputs*, not copy a generated cloud-init drive
-or opaque QEMU arguments:
+## Live migration
 
-| Proxmox input | Odorobo target / migration behavior |
+Live migration of a VM with vsock carries the source guest CID. The destination
+reserves that exact CID or rejects the migration, since the migration stream
+restores the device with its original CID.
+
+Cloud Hypervisor's receive API restores the source's device paths and can't
+override the destination config, and Odorobo's transforms don't rewrite the
+incoming stream. Disk mappings and runtime paths have to match across hosts.
+Live migration of VMs with cloud-init is rejected until the destination seed
+path can be verified. Importing cloud-init snippets into a new VM isn't
+affected.
+
+## Mapping Proxmox VMs
+
+This repository doesn't include a Proxmox importer, and the manifest isn't a
+Proxmox compatibility format. An importer should translate the resolved
+cloud-init inputs, not copy Proxmox's generated cloud-init drive or raw QEMU
+arguments:
+
+| Proxmox input | Odorobo target |
 | --- | --- |
-| `cicustom` user snippet | `desired.cloud_init.user_data` (content, not the Proxmox storage reference) |
-| `cicustom` meta snippet | `desired.cloud_init.meta_data`; preserve or deliberately regenerate `instance-id` |
+| `cicustom` user snippet | `desired.cloud_init.user_data` (the content, not the Proxmox storage reference) |
+| `cicustom` meta snippet | `desired.cloud_init.meta_data`. Keep or deliberately regenerate `instance-id` |
 | `cicustom` vendor snippet | `desired.cloud_init.vendor_data` |
-| Proxmox-generated user, SSH-key, DNS, and other cloud-init settings | Compose into `user_data`/`vendor_data` using cloud-init's documented format; do not copy Proxmox-specific keys verbatim |
-| `ipconfigN` / Proxmox network-config drive | Not represented by a separate manifest field yet. The importer must reject/report this as unsupported or explicitly translate it into a guest-supported mechanism; do not silently drop static addressing |
-| Proxmox `args` or custom QEMU vsock arguments | Not automatically translated. Set `desired.vsock` explicitly and confirm the guest/host protocol and socket endpoint |
+| Generated user, SSH key, DNS, and other cloud-init settings | Rewrite into `user_data` or `vendor_data` in cloud-init's format. Don't copy Proxmox-specific keys |
+| `ipconfigN` / network-config drive | No manifest field yet. Report it as unsupported or translate it into something the guest supports. Don't silently drop static addressing |
+| `args` or custom QEMU vsock arguments | Not translated. Set `desired.vsock` and confirm the guest/host protocol and socket |
 
-Password fields and rendered cloud-init snippets can contain secrets. A
-migration/import flow must avoid logging them and must not place plaintext
-passwords in manifests unless a separately reviewed secret-handling contract
-allows it. Mapping of Proxmox network configuration and secret references is
-future migration work, not implicit behavior of the Cloud Hypervisor driver.
+Passwords and rendered snippets can contain secrets. Importers shouldn't log
+them or put plaintext passwords in manifests until there's a reviewed
+secret-handling design.

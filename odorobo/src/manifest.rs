@@ -112,17 +112,16 @@ impl VmManifest {
     }
 }
 
-/// compares create intent while ignoring node-local observed values. Leaving out
-/// the desired CID means "allocate one for me", which isn't the same as an explicit CID
 #[must_use]
 pub fn same_create_intent(existing: &VmManifest, requested: &VmManifest) -> bool {
-    let mut existing = existing.clone();
-    let mut requested = requested.clone();
-    // observed state has node-assigned values (like an auto-allocated vsock CID),
-    // so it shouldn't make a retry look like a new request
-    existing.observed = None;
-    requested.observed = None;
-    existing == requested
+    without_node_assigned_state(existing) == without_node_assigned_state(requested)
+}
+
+fn without_node_assigned_state(manifest: &VmManifest) -> VmManifest {
+    VmManifest {
+        observed: None,
+        ..manifest.clone()
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
@@ -402,7 +401,7 @@ pub struct ObservedState {
     /// Actionable failure detail when the observed status is `error`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    /// the node-local guest CID vsock is actually using. It's reported for runtime
+    /// the node-local guest CID vsock is using. It's reported for runtime
     /// inspection and migration, but it isn't a hard placement requirement
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vsock_guest_cid: Option<u32>,
