@@ -18,10 +18,36 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 use ulid::Ulid;
 
+fn test_vmid() -> Ulid {
+    Ulid::from_string("01ARZ3NDEKTSV4RRFFQ69G5FAV").expect("valid ulid")
+}
+
+fn placement(agent_id: super::ActorId, lifecycle: VmLifecycle) -> VmPlacement {
+    let last_confirmed_at = (lifecycle == VmLifecycle::Running).then(Instant::now);
+    VmPlacement {
+        agent_id,
+        lifecycle,
+        created_at: Instant::now(),
+        last_confirmed_at,
+    }
+}
+
+fn agent_status(hostname: &str, vms: Vec<Ulid>) -> AgentStatus {
+    AgentStatus {
+        hostname: hostname.to_owned(),
+        vcpus: 1,
+        ram: ByteSize::b(1),
+        used_vcpus: 0,
+        used_ram: ByteSize::b(0),
+        vms,
+        metadata: ObjectMetadata::default(),
+    }
+}
+
 fn test_manifest(vcpus: u32, memory_bytes: u64) -> VmManifest {
     VmManifest {
         api_version: crate::manifest::MANIFEST_VERSION,
-        id: Ulid::from_string("01ARZ3NDEKTSV4RRFFQ69G5FAV").expect("valid ulid"),
+        id: test_vmid(),
         desired: DesiredState {
             metadata: Metadata {
                 name: "test".to_owned(),
@@ -50,18 +76,16 @@ fn requirement(operator: Operator, values: &[&str]) -> AffinityRequirement {
 
 #[test]
 fn expires_unresolved_vm_placeholder_but_retains_vm_intent() {
-    let vmid = Ulid::from_string("01ARZ3NDEKTSV4RRFFQ69G5FAV").expect("valid ulid");
+    let vmid = test_vmid();
     let agent_id = super::ActorId::new(1);
     let mut placements: AHashMap<Ulid, Vec<VmPlacement>> = AHashMap::new();
     placements.insert(
         vmid,
         vec![VmPlacement {
-            agent_id,
-            lifecycle: VmLifecycle::Pending,
             created_at: Instant::now()
                 .checked_sub(Duration::from_secs(121))
                 .expect("test timestamp should be representable"),
-            last_confirmed_at: None,
+            ..placement(agent_id, VmLifecycle::Pending)
         }],
     );
     let manifests = AHashMap::from([(vmid, test_manifest(1, 1))]);
@@ -76,19 +100,11 @@ fn expires_unresolved_vm_placeholder_but_retains_vm_intent() {
 
 #[test]
 fn reserves_pending_vm_resources_until_agent_status_confirms_them() {
-    let vmid = Ulid::from_string("01ARZ3NDEKTSV4RRFFQ69G5FAV").expect("valid ulid");
+    let vmid = test_vmid();
     let agent_id = super::ActorId::new(1);
     let config = test_manifest(4, ByteSize::gib(8).as_u64());
     let mut placements: AHashMap<Ulid, Vec<VmPlacement>> = AHashMap::new();
-    placements.insert(
-        vmid,
-        vec![VmPlacement {
-            agent_id,
-            lifecycle: VmLifecycle::Pending,
-            created_at: Instant::now(),
-            last_confirmed_at: None,
-        }],
-    );
+    placements.insert(vmid, vec![placement(agent_id, VmLifecycle::Pending)]);
 
     let manifests = AHashMap::from([(vmid, config)]);
     assert_eq!(
@@ -99,26 +115,13 @@ fn reserves_pending_vm_resources_until_agent_status_confirms_them() {
 
 #[test]
 fn reconciling_source_agent_preserves_destination_migration_placement() {
-    let vmid = Ulid::from_string("01ARZ3NDEKTSV4RRFFQ69G5FAV").expect("valid ulid");
+    let vmid = test_vmid();
     let source_agent = super::ActorId::new(1);
     let destination_agent = super::ActorId::new(2);
-    let running_placement = |agent_id| VmPlacement {
-        agent_id,
-        lifecycle: VmLifecycle::Running,
-        created_at: Instant::now(),
-        last_confirmed_at: Some(Instant::now()),
-    };
     let manifests = AHashMap::from([(vmid, test_manifest(1, 1))]);
-    let mut placements = AHashMap::from([(vmid, vec![running_placement(source_agent)])]);
-    let destination_status = AgentStatus {
-        hostname: "destination".to_owned(),
-        vcpus: 1,
-        ram: ByteSize::b(1),
-        used_vcpus: 0,
-        used_ram: ByteSize::b(0),
-        vms: vec![vmid],
-        metadata: ObjectMetadata::default(),
-    };
+    let mut placements =
+        AHashMap::from([(vmid, vec![placement(source_agent, VmLifecycle::Running)])]);
+    let destination_status = agent_status("destination", vec![vmid]);
     SchedulerActor::reconcile_agent_placements(
         destination_agent,
         &destination_status,
@@ -127,15 +130,7 @@ fn reconciling_source_agent_preserves_destination_migration_placement() {
     );
     assert_eq!(manifests.len(), 1);
 
-    let source_status = AgentStatus {
-        hostname: "source".to_owned(),
-        vcpus: 1,
-        ram: ByteSize::b(1),
-        used_vcpus: 0,
-        used_ram: ByteSize::b(0),
-        vms: Vec::new(),
-        metadata: ObjectMetadata::default(),
-    };
+    let source_status = agent_status("source", Vec::new());
 
     SchedulerActor::reconcile_agent_placements(
         source_agent,
@@ -158,18 +153,10 @@ fn reconciling_source_agent_preserves_destination_migration_placement() {
 
 #[test]
 fn agent_delta_removal_unplaces_running_placement() {
-    let vmid = Ulid::from_string("01ARZ3NDEKTSV4RRFFQ69G5FAV").expect("valid ulid");
+    let vmid = test_vmid();
     let agent_id = super::ActorId::new(1);
     let manifests = AHashMap::from([(vmid, test_manifest(1, 1))]);
-    let mut placements = AHashMap::from([(
-        vmid,
-        vec![VmPlacement {
-            agent_id,
-            lifecycle: VmLifecycle::Running,
-            created_at: Instant::now(),
-            last_confirmed_at: Some(Instant::now()),
-        }],
-    )]);
+    let mut placements = AHashMap::from([(vmid, vec![placement(agent_id, VmLifecycle::Running)])]);
 
     SchedulerActor::reconcile_agent_delta(agent_id, &[], &[vmid], &manifests, &mut placements);
 
@@ -178,18 +165,10 @@ fn agent_delta_removal_unplaces_running_placement() {
 
 #[test]
 fn agent_delta_removal_retains_pending_placement() {
-    let vmid = Ulid::from_string("01ARZ3NDEKTSV4RRFFQ69G5FAV").expect("valid ulid");
+    let vmid = test_vmid();
     let agent_id = super::ActorId::new(1);
     let manifests = AHashMap::from([(vmid, test_manifest(1, 1))]);
-    let mut placements = AHashMap::from([(
-        vmid,
-        vec![VmPlacement {
-            agent_id,
-            lifecycle: VmLifecycle::Pending,
-            created_at: Instant::now(),
-            last_confirmed_at: None,
-        }],
-    )]);
+    let mut placements = AHashMap::from([(vmid, vec![placement(agent_id, VmLifecycle::Pending)])]);
 
     SchedulerActor::reconcile_agent_delta(agent_id, &[], &[vmid], &manifests, &mut placements);
 
@@ -199,17 +178,9 @@ fn agent_delta_removal_retains_pending_placement() {
 
 #[test]
 fn departed_agent_leaves_empty_placement_for_reconciliation() {
-    let vmid = Ulid::from_string("01ARZ3NDEKTSV4RRFFQ69G5FAV").expect("valid ulid");
+    let vmid = test_vmid();
     let agent_id = super::ActorId::new(1);
-    let mut placements = AHashMap::from([(
-        vmid,
-        vec![VmPlacement {
-            agent_id,
-            lifecycle: VmLifecycle::Running,
-            created_at: Instant::now(),
-            last_confirmed_at: Some(Instant::now()),
-        }],
-    )]);
+    let mut placements = AHashMap::from([(vmid, vec![placement(agent_id, VmLifecycle::Running)])]);
 
     SchedulerActor::remove_agent_placements(agent_id, &AHashSet::new(), &mut placements);
 
@@ -219,17 +190,9 @@ fn departed_agent_leaves_empty_placement_for_reconciliation() {
 
 #[test]
 fn departed_agent_preserves_placement_while_vm_actor_is_reachable() {
-    let vmid = Ulid::from_string("01ARZ3NDEKTSV4RRFFQ69G5FAV").expect("valid ulid");
+    let vmid = test_vmid();
     let agent_id = super::ActorId::new(1);
-    let mut placements = AHashMap::from([(
-        vmid,
-        vec![VmPlacement {
-            agent_id,
-            lifecycle: VmLifecycle::Running,
-            created_at: Instant::now(),
-            last_confirmed_at: Some(Instant::now()),
-        }],
-    )]);
+    let mut placements = AHashMap::from([(vmid, vec![placement(agent_id, VmLifecycle::Running)])]);
 
     SchedulerActor::remove_agent_placements(agent_id, &AHashSet::from([vmid]), &mut placements);
 
@@ -238,7 +201,7 @@ fn departed_agent_preserves_placement_while_vm_actor_is_reachable() {
 
 #[test]
 fn discovered_vm_reconciles_agent_snapshot_received_first() {
-    let vmid = Ulid::from_string("01ARZ3NDEKTSV4RRFFQ69G5FAV").expect("valid ulid");
+    let vmid = test_vmid();
     let agent_id = super::ActorId::new(1);
     let manifests = AHashMap::from([(vmid, test_manifest(1, 1))]);
     let agent_vm_index = AHashMap::from([(agent_id, AHashSet::from([vmid]))]);
@@ -253,27 +216,11 @@ fn discovered_vm_reconciles_agent_snapshot_received_first() {
 
 #[test]
 fn pending_placement_survives_full_snapshot_until_pending_timeout() {
-    let vmid = Ulid::from_string("01ARZ3NDEKTSV4RRFFQ69G5FAV").expect("valid ulid");
+    let vmid = test_vmid();
     let agent_id = super::ActorId::new(1);
-    let mut placements = AHashMap::from([(
-        vmid,
-        vec![VmPlacement {
-            agent_id,
-            lifecycle: VmLifecycle::Pending,
-            created_at: Instant::now(),
-            last_confirmed_at: None,
-        }],
-    )]);
+    let mut placements = AHashMap::from([(vmid, vec![placement(agent_id, VmLifecycle::Pending)])]);
     let manifests = AHashMap::from([(vmid, test_manifest(1, 1))]);
-    let empty_status = AgentStatus {
-        hostname: "agent".to_owned(),
-        vcpus: 1,
-        ram: ByteSize::b(1),
-        used_vcpus: 0,
-        used_ram: ByteSize::b(0),
-        vms: Vec::new(),
-        metadata: ObjectMetadata::default(),
-    };
+    let empty_status = agent_status("agent", Vec::new());
 
     SchedulerActor::reconcile_agent_placements(
         agent_id,
@@ -287,31 +234,21 @@ fn pending_placement_survives_full_snapshot_until_pending_timeout() {
 
 #[test]
 fn stale_running_placement_is_expired_by_full_snapshot() {
-    let vmid = Ulid::from_string("01ARZ3NDEKTSV4RRFFQ69G5FAV").expect("valid ulid");
+    let vmid = test_vmid();
     let agent_id = super::ActorId::new(1);
     let mut placements = AHashMap::from([(
         vmid,
         vec![VmPlacement {
-            agent_id,
-            lifecycle: VmLifecycle::Running,
-            created_at: Instant::now(),
             last_confirmed_at: Some(
                 Instant::now()
                     .checked_sub(Duration::from_secs(31))
                     .expect("test timestamp should be representable"),
             ),
+            ..placement(agent_id, VmLifecycle::Running)
         }],
     )]);
     let manifests = AHashMap::from([(vmid, test_manifest(1, 1))]);
-    let empty_status = AgentStatus {
-        hostname: "agent".to_owned(),
-        vcpus: 1,
-        ram: ByteSize::b(1),
-        used_vcpus: 0,
-        used_ram: ByteSize::b(0),
-        vms: Vec::new(),
-        metadata: ObjectMetadata::default(),
-    };
+    let empty_status = agent_status("agent", Vec::new());
 
     SchedulerActor::reconcile_agent_placements(
         agent_id,
@@ -327,21 +264,13 @@ fn stale_running_placement_is_expired_by_full_snapshot() {
 fn vm_cleanup_unplaces_vm_without_another_discovered_actor() {
     let agent_id = super::ActorId::new(1);
     let vm_actor_id = super::ActorId::new(2);
-    let vmid = Ulid::from_string("01ARZ3NDEKTSV4RRFFQ69G5FAV").expect("valid ulid");
+    let vmid = test_vmid();
     let mut scheduler = SchedulerActor {
         agent_data_cache: AHashMap::new(),
         agent_keepalive_tasks: AHashMap::new(),
         vm_actorid_ulid_map: AHashMap::from([(vm_actor_id, vmid)]),
         vm_manifests: AHashMap::from([(vmid, test_manifest(1, 1))]),
-        vm_placements: AHashMap::from([(
-            vmid,
-            vec![VmPlacement {
-                agent_id,
-                lifecycle: VmLifecycle::Running,
-                created_at: Instant::now(),
-                last_confirmed_at: Some(Instant::now()),
-            }],
-        )]),
+        vm_placements: AHashMap::from([(vmid, vec![placement(agent_id, VmLifecycle::Running)])]),
         vm_data_cache: AHashMap::from([(vmid, vec![CachedVMActor { actor_ref: None }])]),
         vm_keepalive_tasks: AHashMap::new(),
         pending_resources_cache: None,
@@ -358,17 +287,12 @@ fn vm_cleanup_unplaces_vm_without_another_discovered_actor() {
 
 #[test]
 fn failed_create_rolls_back_state_without_an_actor() {
-    let vmid = Ulid::from_string("01ARZ3NDEKTSV4RRFFQ69G5FAV").expect("valid ulid");
+    let vmid = test_vmid();
     let mut manifests = AHashMap::from([(vmid, test_manifest(1, 1))]);
     let mut actor_map = AHashMap::new();
     let mut placements = AHashMap::from([(
         vmid,
-        vec![VmPlacement {
-            agent_id: super::ActorId::new(1),
-            lifecycle: VmLifecycle::Pending,
-            created_at: Instant::now(),
-            last_confirmed_at: None,
-        }],
+        vec![placement(super::ActorId::new(1), VmLifecycle::Pending)],
     )]);
     let mut data_cache = AHashMap::from([(vmid, vec![CachedVMActor { actor_ref: None }])]);
 
@@ -389,7 +313,7 @@ fn failed_create_rolls_back_state_without_an_actor() {
 
 #[test]
 fn failed_create_keeps_state_if_actor_exists() {
-    let vmid = Ulid::from_string("01ARZ3NDEKTSV4RRFFQ69G5FAV").expect("valid ulid");
+    let vmid = test_vmid();
     let mut manifests = AHashMap::from([(vmid, test_manifest(1, 1))]);
     let mut actor_map = AHashMap::new();
     let mut placements = AHashMap::new();
@@ -410,7 +334,7 @@ fn failed_create_keeps_state_if_actor_exists() {
 
 #[test]
 fn explicit_stop_removes_vm_intent_and_actor_mapping() {
-    let vmid = Ulid::from_string("01ARZ3NDEKTSV4RRFFQ69G5FAV").expect("valid ulid");
+    let vmid = test_vmid();
     let vm_actor_id = super::ActorId::new(2);
     let agent_id = super::ActorId::new(1);
     let mut scheduler = SchedulerActor {
@@ -441,7 +365,7 @@ fn agent_cleanup_does_not_remove_unrelated_vm_state() {
     let agent_id = super::ActorId::new(1);
     let vm_actor_id = super::ActorId::new(2);
     let placement_agent_id = super::ActorId::new(3);
-    let vmid = Ulid::from_string("01ARZ3NDEKTSV4RRFFQ69G5FAV").expect("valid ulid");
+    let vmid = test_vmid();
     let mut scheduler = SchedulerActor {
         agent_data_cache: AHashMap::new(),
         agent_keepalive_tasks: AHashMap::new(),
@@ -449,12 +373,7 @@ fn agent_cleanup_does_not_remove_unrelated_vm_state() {
         vm_manifests: AHashMap::from([(vmid, test_manifest(1, 1))]),
         vm_placements: AHashMap::from([(
             vmid,
-            vec![VmPlacement {
-                agent_id: placement_agent_id,
-                lifecycle: VmLifecycle::Running,
-                created_at: Instant::now(),
-                last_confirmed_at: Some(Instant::now()),
-            }],
+            vec![placement(placement_agent_id, VmLifecycle::Running)],
         )]),
         vm_data_cache: AHashMap::from([(vmid, vec![CachedVMActor { actor_ref: None }])]),
         vm_keepalive_tasks: AHashMap::new(),
@@ -476,7 +395,7 @@ fn agent_cleanup_does_not_remove_unrelated_vm_state() {
 fn vm_cleanup_does_not_remove_unrelated_agent_state() {
     let agent_id = super::ActorId::new(1);
     let vm_actor_id = super::ActorId::new(2);
-    let vmid = Ulid::from_string("01ARZ3NDEKTSV4RRFFQ69G5FAV").expect("valid ulid");
+    let vmid = test_vmid();
     let mut scheduler = SchedulerActor {
         agent_data_cache: AHashMap::new(),
         agent_keepalive_tasks: AHashMap::new(),
