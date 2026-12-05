@@ -4,13 +4,13 @@ use std::path::Path;
 
 const LOCKFILE: &str = "/var/lock/odorobo.lock";
 
-/// holds an exclusive flock on the lockfile for as long as it's alive.
-///
-/// the kernel drops the lock when the process dies, however it dies (SIGKILL
-/// from systemd's stop timeout, a second signal's `exit(1)`, a panic with
-/// abort), so a leftover file never blocks the next start. the file itself is
-/// never removed. unlinking it while another process has it open would let two
-/// instances each lock a different inode
+/* the kernel drops the flock however the process dies (SIGKILL from systemd's
+ * stop timeout, a second signal's `exit(1)`, a panic with abort), so a leftover
+ * file never blocks the next start
+ *
+ * we never remove the file. unlinking it while another process has it open
+ * would let two instances each lock a different inode
+ */
 pub struct Lockfile(Option<File>);
 
 impl Drop for Lockfile {
@@ -69,10 +69,8 @@ fn acquire(path: &Path) -> Result<Lockfile, String> {
 }
 
 /// Register termination signals to watch
-///
-/// the first signal sets the flag so main can stop. a second one exits right
-/// away, which is fine for the lockfile since the kernel releases its flock on
-/// exit
+// a second signal exits right away, which is fine for the lockfile since the
+// kernel releases the flock on exit
 pub fn register_termsigs() -> std::io::Result<std::sync::Arc<std::sync::atomic::AtomicBool>> {
     let term = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     for sig in signal_hook::consts::TERM_SIGNALS {

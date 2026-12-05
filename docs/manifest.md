@@ -14,10 +14,10 @@ metadata, and affinity. The manifest separates those concerns so the control
 plane can provide stable intent without depending on the legacy shape.
 
 The Cloud Hypervisor driver consumes compute and boot settings, resolves
-network and storage references through node-local transforms, and translates
+network and storage references through node-local transforms, and turns
 cloud-init into a NoCloud seed disk. Firmware and serial/platform defaults are
-driver-owned. Vsock is passed to Cloud Hypervisor directly after the node-local
-agent allocates or reserves its guest CID.
+driver-owned. Vsock goes to Cloud Hypervisor once the agent has allocated or
+reserved the guest CID.
 
 ## State ownership
 
@@ -32,7 +32,7 @@ Odorobo should provision. It contains:
   Cloud Hypervisor has no per-disk boot index, so providers must preserve this order when
   translating the manifest. The control plane owns attachment identity and ordering; the
   provider driver/storage transform resolves the URI or volume ID to a node-local device path.
-  Current URI support and attachment lifecycle are documented in [the storage contract](storage.md).
+  Supported URIs and the attachment lifecycle are in [the storage contract](storage.md).
 - `networks`: stable network IDs and optional guest MAC addresses. The control plane owns
   the attachment identity and requested MAC; the provider networking transform resolves
   the network to a host interface or tap device.
@@ -45,22 +45,19 @@ Odorobo should provision. It contains:
 - `cloud_init`: paired NoCloud user-data and meta-data, plus optional
   vendor-data. The Cloud Hypervisor driver attaches them as a read-only
   `CIDATA` seed disk.
-- `vsock`: optional guest CID. If it's omitted, the node-local agent allocates
-  one and reports it under `observed.vsock_guest_cid`, leaving
-  `desired.vsock.guest_cid` unset so another node can allocate its own. A
-  requested CID that's already in use on the node fails creation. The host-side
-  socket isn't part of the manifest. The driver derives it and reports it as
-  `observed.vsock_socket`.
+- `vsock`: optional guest CID. If it's omitted, the agent allocates one and
+  reports it in `observed.vsock_guest_cid`, leaving `desired.vsock.guest_cid`
+  unset so another node can allocate its own. A requested CID that's already in
+  use on the node fails creation. The host-side socket isn't a manifest field.
+  The driver picks it and reports it in `observed.vsock_socket`.
 
 See [guest provisioning](provisioning.md) for guest requirements, CID leases,
 and migration limits.
 
 `observed` is reported by Odorobo and is never used as desired input. It records
 status, the node currently running the VM, the provider's runtime state, an
-error message when applicable, and the effective node-local vsock guest CID and
-host-side vsock socket path (`vsock_socket`), which the driver always places in
-the VM runtime directory.
-Cloud Hypervisor configuration and generated paths are observed/driver-owned
+error message when applicable, and the vsock guest CID and host-side socket in
+use. Cloud Hypervisor configuration and generated paths are observed/driver-owned
 implementation details, not manifest fields.
 
 Providers may reject a valid manifest field when they cannot implement it, but
@@ -80,9 +77,9 @@ non-zero vCPUs and memory, and satisfy these relationships:
   finite numeric value.
 - Every network must have a non-empty, non-whitespace ID.
 - Cloud-init must provide non-empty user-data and meta-data together,
-  meta-data must declare an `instance-id`, and vendor-data, if present, must
-  not be empty. Keep the snippets well under
-  1 MiB, the actor request limit for the whole manifest.
+  meta-data must declare an `instance-id`, and vendor-data, if present, can't
+  be empty. Keep the snippets well under 1 MiB, the actor request limit for the
+  whole manifest.
 - An explicit vsock guest CID must be between 3 and 4294967294.
 
 Invalid field combinations are rejected during deserialization, as are unknown

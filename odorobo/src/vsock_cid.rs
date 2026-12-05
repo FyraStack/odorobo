@@ -783,7 +783,7 @@ mod tests {
     fn temp_files_left_by_an_earlier_boot_dont_block_writes() {
         let harness = Harness::new();
         fs::create_dir_all(&harness.directory).unwrap();
-        // what the old pid-and-counter naming would pick first after a reboot
+        // the name a pid-and-counter scheme would pick first after a reboot
         let leftover = harness
             .allocator
             .registry_path

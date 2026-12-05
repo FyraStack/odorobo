@@ -22,8 +22,8 @@ use super::{
 const UNRESOLVED_VM_CACHE_TIMEOUT: Duration = Duration::from_secs(120);
 // Previously observed VMs are expired promptly when repeated status updates omit them.
 const UNCONFIRMED_RUNNING_PLACEMENT_TIMEOUT: Duration = Duration::from_secs(30);
-// a peer we haven't heard from in this long gets dropped from pending deletes so they can finish.
-// it might still be running the VM, which is why forgetting it logs a warning
+// an owner that's been gone this long gets dropped from pending deletes so they can finish.
+// it might still be running the VM, so forgetting it logs a warning
 pub(super) const DEPARTED_DELETE_OWNER_GRACE: Duration = Duration::from_secs(300);
 
 impl SchedulerActor {

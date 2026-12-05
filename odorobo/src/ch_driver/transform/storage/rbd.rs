@@ -256,9 +256,9 @@ impl RbdImage {
 }
 
 impl RbdImage {
-    /// validate the original URI before URL parsing can normalize dot segments or
-    /// strip URL whitespace/control characters. pool names stay case-sensitive
-    /// like in Ceph, and any rewrite by the parser gets rejected below
+    // check the raw URI before URL parsing can normalize dot segments or strip
+    // whitespace and control characters. pool names stay case-sensitive like in
+    // Ceph, so any rewrite by the parser gets rejected below
     pub(super) fn parse_uri(value: &str) -> Result<Self> {
         let resource = value
             .strip_prefix("rbd://")
@@ -379,13 +379,15 @@ impl StorageDriver for RbdStorage {
 
     async fn resolve(&self, uri: &Url, handle: Option<&Path>) -> Result<PathBuf> {
         let image = RbdImage::try_from(uri)?;
-        // map() uses `--options noudev`: with udev enabled, the rbd CLI waits
-        // for a udev event in its own network namespace, but rbd devices are
-        // created in the host's namespace, so that wait never completes in a
-        // container. The kernel uevent still reaches the host's udevd, so the
-        // stable path appears shortly after the map. the link has to point at
-        // our own device if we mapped it. Fall back to the kernel device name
-        // (e.g. /dev/rbd0) when the host has no ceph udev rule.
+        /* map() passes `--options noudev` bc the rbd CLI otherwise waits for a
+         * udev event in its own network namespace. rbd devices show up in the
+         * host's namespace, so in a container that wait never finishes. the
+         * host's udevd still gets the uevent, so the stable link shows up a bit
+         * after the map
+         *
+         * the link has to point at our own device if we mapped it. hosts
+         * without the Ceph udev rule fall back to the kernel device (/dev/rbd0)
+         */
         let udev_path = image.device_path();
         if wait_for_udev_link(&udev_path, handle, UDEV_WAIT).await {
             return Ok(udev_path);

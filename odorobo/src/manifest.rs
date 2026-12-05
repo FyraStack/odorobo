@@ -379,7 +379,7 @@ pub struct CloudInit {
     pub user_data: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meta_data: Option<String>,
-    /// optional `NoCloud` vendor-data for cloud-init
+    /// Optional NoCloud vendor-data.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vendor_data: Option<String>,
 }
@@ -387,7 +387,7 @@ pub struct CloudInit {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Vsock {
-    /// optional guest CID. if it's left out, the agent picks one and saves it
+    /// Optional guest CID. When omitted, the agent allocates and persists one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guest_cid: Option<u32>,
 }
@@ -408,11 +408,11 @@ pub struct ObservedState {
     /// Actionable failure detail when the observed status is `error`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    /// the node-local guest CID vsock is using. It's reported for runtime
-    /// inspection and migration, but it isn't a hard placement requirement
+    /// Node-local guest CID in use, reported for inspection and migration.
+    /// It is not a placement requirement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vsock_guest_cid: Option<u32>,
-    /// host-side unix socket Cloud Hypervisor proxies guest vsock connections through
+    /// Host-side Unix socket that Cloud Hypervisor proxies guest vsock connections through.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vsock_socket: Option<String>,
 }

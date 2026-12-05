@@ -854,8 +854,8 @@ impl Message<MigrateVMReceive> for VMActor {
             };
         }
 
-        // Translate before opening a receive socket so invalid intent cannot
-        // leave behind a migration listener that can never complete.
+        // translate first so a bad manifest can't leave behind a migration
+        // listener that never completes
         let runtime_dir = VMInstance::runtime_dir_for(&self.vmid.to_string());
         let resolved_manifest = manifest_with_resolved_vsock_cid(&prep_manifest);
         let config = match to_vm_config_off_runtime(resolved_manifest, runtime_dir).await {

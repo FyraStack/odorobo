@@ -152,8 +152,8 @@ pub struct Config {
     #[clap(long, action = clap::ArgAction::SetTrue)]
     pub no_lockfile: Option<bool>,
 
-    /// Where to keep this node's libp2p identity key. Defaults to
-    /// /var/lib/odorobo/peer-key. Each instance on a host needs its own
+    /// Path to this node's libp2p identity key (default /var/lib/odorobo/peer-key).
+    /// Instances sharing a host each need their own
     #[clap(long)]
     pub peer_key_path: Option<String>,
 }

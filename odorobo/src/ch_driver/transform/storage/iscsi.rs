@@ -356,8 +356,8 @@ async fn portal_matches(
 }
 
 impl ISCSITarget {
-    /// validate the original URI before URL parsing can normalize dot segments or
-    /// strip URL whitespace/control characters, same idea as the RBD raw check
+    // check the raw URI before URL parsing can normalize dot segments or strip
+    // whitespace and control characters, same idea as the RBD raw check
     pub(super) fn parse_uri(value: &str) -> Result<Self> {
         let resource = value
             .strip_prefix("iscsi://")
@@ -379,8 +379,8 @@ impl ISCSITarget {
 impl TryFrom<&Url> for ISCSITarget {
     type Error = stable_eyre::Report;
 
-    /// accepts exactly `iscsi://<portal>[:<port>]/<iqn>/<lun>`. a bad LUN is an
-    /// error, never LUN 0, since guessing boots the VM off the wrong disk
+    // a bad LUN is an error instead of LUN 0, since guessing boots the VM off
+    // the wrong disk
     fn try_from(uri: &Url) -> Result<Self, Self::Error> {
         ensure!(
             uri.scheme() == "iscsi",
@@ -429,7 +429,7 @@ impl TryFrom<&Url> for ISCSITarget {
     }
 }
 
-/// plain decimal digits that fit in a u32. the old `lun<n>` form still works
+// `lun<n>` is still accepted so existing manifests keep working
 fn parse_lun(segment: &str) -> Result<u32> {
     let digits = segment.strip_prefix("lun").unwrap_or(segment);
     ensure!(
@@ -1211,7 +1211,7 @@ mod tests {
     #[test]
     fn rejects_malformed_iscsi_uris_instead_of_guessing_lun_0() {
         for input in [
-            // LUNs that used to quietly become LUN 0
+            // malformed LUNs, which must not fall back to LUN 0
             "iscsi://san/iqn.x:tgt/lun-1",
             "iscsi://san/iqn.x:tgt/-1",
             "iscsi://san/iqn.x:tgt/+1",
@@ -1223,7 +1223,7 @@ mod tests {
             "iscsi://san/iqn.x:tgt",
             "iscsi://san/",
             "iscsi://san",
-            // extra segments used to get ignored
+            // extra, empty, or missing segments
             "iscsi://san/iqn.x:tgt/1/garbage",
             "iscsi://san/iqn.x:tgt/1/",
             "iscsi://san//1",

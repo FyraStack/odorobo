@@ -452,7 +452,6 @@ impl Message<ReconcileVmPlacements> for SchedulerActor {
     }
 }
 
-/// Settles a reconcile-dispatched create the same way an explicit create is settled.
 impl Message<ReconcileCreateFinished> for SchedulerActor {
     type Reply = ();
 
