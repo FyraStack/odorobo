@@ -8,6 +8,6 @@
     "networks": [],
     "placement": {},
     "boot": { "start": true },
-    "vsock": { "guest_cid": 42, "socket": "/run/odorobo/vms/vsock/vsock.sock" }
+    "vsock": { "guest_cid": 42 }
   }
 }

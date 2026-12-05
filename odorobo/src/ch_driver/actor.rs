@@ -124,6 +124,12 @@ struct ConsoleBuffer {
 impl Console {
     /// Attach to a Cloud Hypervisor serial socket and start spooling its output.
     pub async fn attach_socket(&self, socket_path: std::path::PathBuf) -> Result<()> {
+        // Cloud Hypervisor drops its current serial client whenever a new one connects,
+        // so we only connect while holding the lock and nobody's attached yet
+        let mut writer_guard = self.writer.lock().await;
+        if writer_guard.is_some() {
+            return Ok(());
+        }
         let stream = UnixStream::connect(&socket_path).await.map_err(|err| {
             Report::msg(format!(
                 "failed to attach console spool to {}: {err}",
@@ -131,10 +137,6 @@ impl Console {
             ))
         })?;
         let (mut reader, writer) = stream.into_split();
-        let mut writer_guard = self.writer.lock().await;
-        if writer_guard.is_some() {
-            return Ok(());
-        }
         *writer_guard = Some(writer);
         drop(writer_guard);
 
@@ -154,6 +156,7 @@ impl Console {
                     }
                 }
             }
+            *spool.writer.lock().await = None;
         });
         Ok(())
     }
@@ -243,6 +246,48 @@ mod tests {
         assert_eq!(&history[..4], b"aaaa");
         assert_eq!(&history[CONSOLE_SPOOL_SIZE - 4..], b"tail");
     }
+
+    #[tokio::test]
+    async fn console_attaches_once_and_reattaches_after_the_spool_closes() {
+        use std::time::Duration;
+        use tokio::{io::AsyncWriteExt, net::UnixListener};
+
+        let directory =
+            std::env::temp_dir().join(format!("odorobo-console-attach-{}", ulid::Ulid::generate()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let socket = directory.join("console.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let console = Console::default();
+
+        console.attach_socket(socket.clone()).await.unwrap();
+        let (mut first, _) = listener.accept().await.unwrap();
+        console.attach_socket(socket.clone()).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                .await
+                .is_err(),
+            "a second attach must not open another serial connection"
+        );
+
+        first.write_all(b"before migration").await.unwrap();
+        drop(first);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while console.writer.lock().await.is_some() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        console.attach_socket(socket.clone()).await.unwrap();
+        let (_second, _) = tokio::time::timeout(Duration::from_secs(1), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        console.write_input(b"after reattach").await.unwrap();
+        assert_eq!(console.history().await, b"before migration");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -262,6 +307,7 @@ pub struct VMActor {
     pub manifest: Option<VmManifest>,
     delete_requested: bool,
     cleanup_proof: Arc<VMCleanupProof>,
+    vmm_pid: Option<u32>,
     process_watcher: Option<(
         tokio::sync::oneshot::Sender<()>,
         JoinHandle<std::io::Result<ExitStatus>>,
@@ -290,14 +336,32 @@ fn allocate_vsock_cid(
             .reserve_with_previous(vmid, requested_cid)
             .map_err(|error| classify_cid_reservation_error(error, cleanup_proof))?;
         cleanup_proof.own_lease(reservation.token);
-        manifest
-            .observed
-            .get_or_insert_with(Default::default)
-            .vsock_guest_cid = Some(reservation.cid);
+        let observed = manifest.observed.get_or_insert_with(Default::default);
+        observed.vsock_guest_cid = Some(reservation.cid);
+        observed.vsock_socket = Some(
+            VMInstance::vsock_socket_path_in(&VMInstance::runtime_dir_for(&vmid.to_string()))
+                .to_string_lossy()
+                .into_owned(),
+        );
         return Ok(Some(reservation));
     }
     VsockCidAllocator::from_environment().ensure_no_active_lease(vmid)?;
     Ok(None)
+}
+
+fn record_vmm_process(
+    vmid: ulid::Ulid,
+    reservation: Option<&VsockCidReservation>,
+    vmm_pid: Option<u32>,
+) {
+    let (Some(reservation), Some(pid)) = (reservation, vmm_pid) else {
+        return;
+    };
+    if let Err(error) =
+        VsockCidAllocator::from_environment().record_vmm_process_owned(vmid, reservation.token, pid)
+    {
+        warn!(%vmid, pid, ?error, "failed to record VMM process for vsock lease; it stays active until exit is confirmed or the host reboots");
+    }
 }
 
 fn classify_cid_reservation_error(error: Report, cleanup_proof: &VMCleanupProof) -> Report {
@@ -400,6 +464,7 @@ impl Actor for VMActor {
         (vmid, mut vm_config, cleanup_proof): Self::Args,
         actor_ref: ActorRef<Self>,
     ) -> Result<Self> {
+        VMInstance::claim_runtime_dir(&vmid.to_string()).await?;
         let cid_reservation = vm_config
             .as_mut()
             .map(|manifest| allocate_vsock_cid(vmid, manifest, false, &cleanup_proof))
@@ -430,11 +495,16 @@ impl Actor for VMActor {
             }
         };
         cleanup_proof.set_process_exit_confirmed(false);
+        let mut vmm_pid = None;
         let mut vminstance = match VMInstance::spawn(
             &vmid.to_string(),
             vm_config_for_ch,
             boot,
             None,
+            |pid| {
+                vmm_pid = Some(pid);
+                record_vmm_process(vmid, cid_reservation.as_ref(), Some(pid));
+            },
         )
         .await
         {
@@ -561,6 +631,7 @@ impl Actor for VMActor {
             manifest: vm_config,
             delete_requested: false,
             cleanup_proof,
+            vmm_pid,
             process_watcher,
         })
     }
@@ -783,6 +854,7 @@ impl Message<MigrateVMReceive> for VMActor {
                     };
                 }
             };
+        record_vmm_process(self.vmid, cid_reservation.as_ref(), self.vmm_pid);
 
         let receive_succeeded = Arc::new(AtomicBool::new(false));
         self.migration_state = Some(MigrationState {
@@ -901,6 +973,8 @@ impl Message<MigrationFinished> for VMActor {
                 if let Some(task) = state.console_attach_task.take() {
                     task.abort();
                 }
+                // a no-op when the retry task already attached, since attach_socket
+                // refuses to open a second connection that would kick the first one off
                 if let Err(error) = self
                     .console
                     .attach_socket(self.vm_instance.console_socket_path())

@@ -1,6 +1,6 @@
 //! Remote actor discovery, polling tasks, and their internal messages.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use kameo::prelude::*;
 use libp2p::futures::TryStreamExt;
@@ -305,6 +305,7 @@ impl Message<AgentUpdated> for SchedulerActor {
     type Reply = ();
 
     async fn handle(&mut self, msg: AgentUpdated, _ctx: &mut Context<Self, Self::Reply>) {
+        self.mark_delete_owner_seen(VmDeleteOwner::agent(msg.actor_id));
         let observed = match &msg.update {
             AgentStatusUpdate::Full { revision, status }
                 if self
@@ -421,6 +422,7 @@ impl Message<ReconcileVmPlacements> for SchedulerActor {
     async fn handle(&mut self, _msg: ReconcileVmPlacements, _ctx: &mut Context<Self, Self::Reply>) {
         Self::cleanup_unresolved_vm_cache(&mut self.vm_placements, &mut self.vm_data_cache);
         self.invalidate_pending_resources();
+        self.forget_departed_delete_owners(Instant::now());
 
         let unplaced_vms: Vec<_> = self
             .vm_manifests
@@ -438,28 +440,12 @@ impl Message<ReconcileVmPlacements> for SchedulerActor {
             match self.schedule_agent(&request) {
                 Ok(agent) => {
                     self.remember_agent_ref(&agent);
-                    self.remember_vm_delete_owner(vmid, VmDeleteOwner::agent(agent.id()));
-                    self.vm_placements
-                        .entry(vmid)
-                        .or_default()
-                        .push(super::VmPlacement {
-                            agent_id: agent.id(),
-                            lifecycle: super::VmLifecycle::Pending,
-                            created_at: std::time::Instant::now(),
-                            last_confirmed_at: None,
-                        });
-                    self.vm_data_cache
-                        .entry(vmid)
-                        .or_default()
-                        .push(CachedVMActor { actor_ref: None });
-                    if let Err(error) = agent.tell(&request).send() {
+                    self.reserve_pending_placement(vmid, agent.id());
+                    let dispatched = agent.tell(&request).send();
+                    if let Err(error) = &dispatched {
                         warn!(?error, %vmid, "failed to recreate unplaced VM");
-                        self.vm_placements.insert(vmid, Vec::new());
-                        self.vm_data_cache.remove(&vmid);
-                    } else {
-                        // The next iteration must account for this new pending reservation.
-                        self.invalidate_pending_resources();
                     }
+                    self.settle_reconcile_dispatch(vmid, agent.id(), dispatched.is_ok());
                 }
                 Err(error) => trace!(?error, %vmid, "no eligible agent to recreate VM"),
             }

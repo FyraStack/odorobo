@@ -105,9 +105,14 @@ impl ISCSITarget {
                 if connection_port != port {
                     continue;
                 }
-                let runtime_address =
-                    read_sysfs_if_present(&connection.path().join("address")).await?;
-                if portal_matches(host, port, address.trim(), runtime_address.as_deref()).await? {
+                if portal_matches(
+                    host,
+                    port,
+                    address.trim(),
+                    &connection.path().join("address"),
+                )
+                .await?
+                {
                     let actual = Self {
                         host: format_portal(address.trim(), connection_port),
                         iqn: self.iqn.clone(),
@@ -258,6 +263,23 @@ async fn read_sysfs_if_present(path: &Path) -> Result<Option<String>> {
     }
 }
 
+async fn read_connected_address(path: &Path) -> Result<Option<String>> {
+    match tokio::fs::read_to_string(path).await {
+        Ok(contents) => Ok(Some(contents)),
+        Err(error) if connected_address_unavailable(&error) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+// iscsi_sw_tcp returns ENOTCONN for the address param while the session is recovering
+// and the connection can disappear mid-scan, so treat both like a missing address
+fn connected_address_unavailable(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotConnected
+    ) || matches!(error.raw_os_error(), Some(libc::ENOTCONN | libc::ENODEV))
+}
+
 fn confirms_exactly_one_new_login(stdout: &[u8], iqn: &str) -> bool {
     let target = format!(", target: {iqn}, portal: ");
     String::from_utf8_lossy(stdout)
@@ -319,7 +341,7 @@ async fn portal_matches(
     host: &str,
     port: u16,
     persistent: &str,
-    runtime: Option<&str>,
+    connected_address_path: &Path,
 ) -> Result<bool> {
     let persistent = persistent.trim_matches(['[', ']']);
     if host.eq_ignore_ascii_case(persistent) {
@@ -330,8 +352,10 @@ async fn portal_matches(
     if persistent_ip.is_some_and(|address| addresses.contains(&address)) {
         return Ok(true);
     }
-    if let Some(runtime) =
-        runtime.and_then(|value| value.trim().trim_matches(['[', ']']).parse::<IpAddr>().ok())
+    let runtime = read_connected_address(connected_address_path).await?;
+    if let Some(runtime) = runtime
+        .as_deref()
+        .and_then(|value| value.trim().trim_matches(['[', ']']).parse::<IpAddr>().ok())
     {
         return Ok(addresses.contains(&runtime));
     }
@@ -642,6 +666,7 @@ mod tests {
     fn synthetic_transformer(state: &Arc<SyntheticStorage>) -> Arc<StorageDriverTransformer> {
         Arc::new(StorageDriverTransformer {
             registry: Arc::default(),
+            lease_root: None,
             ..StorageDriverTransformer::new().with_backend(Arc::clone(state))
         })
     }
@@ -952,6 +977,43 @@ mod tests {
         let target = ISCSITarget::from(&Url::parse("iscsi://127.0.0.1/iqn.test/0").unwrap());
         drop(target.session_exists_at(&root).await.unwrap_err());
         tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn persistent_portal_match_never_reads_connected_address() {
+        let root = std::env::temp_dir().join(format!(
+            "odorobo-iscsi-recovering-{}",
+            ulid::Ulid::generate()
+        ));
+        synthetic_session(&root, 17, "127.0.0.1\n", None).await;
+        let unreadable_address = root.join("iscsi_connection/connection17:0/address");
+        tokio::fs::create_dir_all(&unreadable_address)
+            .await
+            .unwrap();
+        let target = ISCSITarget::from(&Url::parse("iscsi://127.0.0.1/iqn.test/0").unwrap());
+        let session = target
+            .session_by_persistent_portal_at(&root)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(session.host, "127.0.0.1:3260");
+        let other = ISCSITarget::from(&Url::parse("iscsi://127.0.0.2/iqn.test/0").unwrap());
+        drop(other.session_exists_at(&root).await.unwrap_err());
+        tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[test]
+    fn recovering_connection_address_is_treated_as_missing() {
+        for errno in [libc::ENOTCONN, libc::ENODEV, libc::ENOENT] {
+            assert!(connected_address_unavailable(
+                &std::io::Error::from_raw_os_error(errno)
+            ));
+        }
+        for errno in [libc::EACCES, libc::EISDIR, libc::EIO] {
+            assert!(!connected_address_unavailable(
+                &std::io::Error::from_raw_os_error(errno)
+            ));
+        }
     }
 
     #[tokio::test]

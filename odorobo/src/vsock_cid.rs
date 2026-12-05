@@ -17,7 +17,9 @@ use ulid::Ulid;
 
 const FIRST_GUEST_CID: u32 = 3;
 const MAX_GUEST_CID: u32 = u32::MAX - 1;
-const REGISTRY_VERSION: u32 = 1;
+const REGISTRY_VERSION: u32 = 2;
+const UNOWNED_LEASES_REGISTRY_VERSION: u32 = 1;
+const BOOT_ID_PATH: &str = "/proc/sys/kernel/random/boot_id";
 const REGISTRY_ENV: &str = "ODOROBO_VSOCK_CID_REGISTRY";
 const DEFAULT_REGISTRY: &str = "/var/lib/odorobo/vsock-cids.json";
 static NEXT_TEMP_FILE: AtomicU64 = AtomicU64::new(0);
@@ -27,6 +29,8 @@ pub struct VsockCidAllocator {
     registry_path: PathBuf,
     #[cfg(test)]
     sync_fault: Option<RegistrySyncFault>,
+    #[cfg(test)]
+    fake_host: Option<std::sync::Arc<FakeHost>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -48,6 +52,31 @@ enum RegistrySyncFault {
     Directory,
 }
 
+#[cfg(test)]
+#[derive(Debug, Default)]
+struct FakeHost {
+    boot_id: std::sync::Mutex<String>,
+    process_start_times: std::sync::Mutex<std::collections::HashMap<u32, u64>>,
+}
+
+#[cfg(test)]
+impl FakeHost {
+    fn boot_id(&self) -> String {
+        self.boot_id
+            .lock()
+            .expect("fake host lock poisoned")
+            .clone()
+    }
+
+    fn process_start_time(&self, pid: u32) -> Option<u64> {
+        self.process_start_times
+            .lock()
+            .expect("fake host lock poisoned")
+            .get(&pid)
+            .copied()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct VsockLeaseToken(Ulid);
 
@@ -59,6 +88,21 @@ pub struct VsockCidReservation {
     previous_process_exited: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct VmmProcess {
+    pid: u32,
+    start_time: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct LeaseHolder {
+    boot_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vmm: Option<VmmProcess>,
+}
+
 #[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Registry {
@@ -68,6 +112,8 @@ struct Registry {
     process_exited: BTreeSet<String>,
     #[serde(default)]
     lease_tokens: BTreeMap<String, VsockLeaseToken>,
+    #[serde(default)]
+    holders: BTreeMap<String, LeaseHolder>,
 }
 
 impl Registry {
@@ -85,6 +131,7 @@ impl Registry {
         self.assignments.remove(vmid);
         self.process_exited.remove(vmid);
         self.lease_tokens.remove(vmid);
+        self.holders.remove(vmid);
     }
 }
 
@@ -94,6 +141,8 @@ impl VsockCidAllocator {
             registry_path: registry_path.into(),
             #[cfg(test)]
             sync_fault: None,
+            #[cfg(test)]
+            fake_host: None,
         }
     }
 
@@ -109,6 +158,7 @@ impl VsockCidAllocator {
         requested: Option<u32>,
     ) -> Result<VsockCidReservation> {
         let token = VsockLeaseToken(Ulid::generate());
+        let boot_id = self.current_boot_id()?;
         self.with_registry_token(Some(token), |registry| {
             let lease_owner = vmid;
             let vmid = vmid.to_string();
@@ -148,7 +198,10 @@ impl VsockCidAllocator {
                 registry.assignments.insert(vmid.clone(), cid);
             }
             registry.process_exited.remove(&vmid);
-            registry.lease_tokens.insert(vmid, token);
+            registry.lease_tokens.insert(vmid.clone(), token);
+            registry
+                .holders
+                .insert(vmid, LeaseHolder { boot_id, vmm: None });
             Ok(VsockCidReservation {
                 cid,
                 token,
@@ -205,6 +258,37 @@ impl VsockCidAllocator {
             if registry.owns_lease(&vmid, token)? {
                 registry.process_exited.insert(vmid);
             }
+            Ok(())
+        })
+    }
+
+    pub fn record_vmm_process_owned(
+        &self,
+        vmid: Ulid,
+        token: VsockLeaseToken,
+        pid: u32,
+    ) -> Result<()> {
+        if !self.registry_path.try_exists()? {
+            return Ok(());
+        }
+        let boot_id = self.current_boot_id()?;
+        let start_time = self.live_process_start_time(pid)?;
+        self.with_registry(|registry| {
+            let vmid = vmid.to_string();
+            if !registry.owns_lease(&vmid, token)? {
+                return Ok(());
+            }
+            let Some(start_time) = start_time else {
+                registry.process_exited.insert(vmid);
+                return Ok(());
+            };
+            registry.holders.insert(
+                vmid,
+                LeaseHolder {
+                    boot_id,
+                    vmm: Some(VmmProcess { pid, start_time }),
+                },
+            );
             Ok(())
         })
     }
@@ -300,22 +384,24 @@ impl VsockCidAllocator {
     }
 
     fn read_registry(&self) -> Result<Registry> {
-        let registry = match fs::read(&self.registry_path) {
+        let mut registry = match fs::read(&self.registry_path) {
             Ok(contents) => serde_json::from_slice::<Registry>(&contents)
                 .wrap_err("vsock CID registry is invalid JSON")?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Registry {
                 version: REGISTRY_VERSION,
-                assignments: BTreeMap::new(),
-                process_exited: BTreeSet::new(),
-                lease_tokens: BTreeMap::new(),
+                ..Registry::default()
             },
             Err(error) => return Err(error).wrap_err("failed to read vsock CID registry"),
         };
-        if registry.version != REGISTRY_VERSION {
-            return Err(eyre!(
-                "unsupported vsock CID registry version {}",
-                registry.version
-            ));
+        match registry.version {
+            REGISTRY_VERSION => {}
+            UNOWNED_LEASES_REGISTRY_VERSION => {
+                // v1 never recorded which boot or VMM held a lease, so every v1 lease
+                // has no holder and gets confirmed exited below like one from an old boot
+                registry.holders.clear();
+                registry.version = REGISTRY_VERSION;
+            }
+            version => return Err(eyre!("unsupported vsock CID registry version {version}")),
         }
         let mut seen = HashSet::new();
         for (vmid, cid) in &registry.assignments {
@@ -328,7 +414,56 @@ impl VsockCidAllocator {
                 return Err(eyre!("vsock CID registry contains duplicate CID {cid}"));
             }
         }
+        self.confirm_exits_of_vanished_holders(&mut registry)?;
         Ok(registry)
+    }
+
+    fn confirm_exits_of_vanished_holders(&self, registry: &mut Registry) -> Result<()> {
+        let boot_id = self.current_boot_id()?;
+        let mut vanished = Vec::new();
+        for vmid in registry.assignments.keys() {
+            if registry.process_exited.contains(vmid) {
+                continue;
+            }
+            if !self.holder_may_be_running(registry.holders.get(vmid), &boot_id)? {
+                vanished.push(vmid.clone());
+            }
+        }
+        registry.process_exited.extend(vanished);
+        Ok(())
+    }
+
+    fn holder_may_be_running(&self, holder: Option<&LeaseHolder>, boot_id: &str) -> Result<bool> {
+        let Some(holder) = holder.filter(|holder| holder.boot_id == boot_id) else {
+            return Ok(false);
+        };
+        let Some(vmm) = holder.vmm else {
+            return Ok(true);
+        };
+        Ok(self.live_process_start_time(vmm.pid)? == Some(vmm.start_time))
+    }
+
+    #[cfg_attr(not(test), allow(clippy::unused_self))]
+    fn current_boot_id(&self) -> Result<String> {
+        #[cfg(test)]
+        if let Some(host) = &self.fake_host {
+            return Ok(host.boot_id());
+        }
+        let boot_id = fs::read_to_string(BOOT_ID_PATH).wrap_err("failed to read host boot ID")?;
+        Ok(boot_id.trim().to_owned())
+    }
+
+    #[cfg_attr(not(test), allow(clippy::unused_self))]
+    fn live_process_start_time(&self, pid: u32) -> Result<Option<u64>> {
+        #[cfg(test)]
+        if let Some(host) = &self.fake_host {
+            return Ok(host.process_start_time(pid));
+        }
+        match fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => live_start_time_from_stat(&stat),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error).wrap_err(format!("failed to inspect process {pid}")),
+        }
     }
 
     fn write_registry(
@@ -393,6 +528,23 @@ impl VsockCidAllocator {
         }
         File::open(parent).and_then(|directory| directory.sync_all())
     }
+}
+
+fn live_start_time_from_stat(stat: &str) -> Result<Option<u64>> {
+    let malformed = || eyre!("malformed /proc stat line: {stat}");
+    // comm can contain spaces and parens, so the real fields start after the last ')'
+    let (_, fields) = stat.rsplit_once(')').ok_or_else(malformed)?;
+    let mut fields = fields.split_whitespace();
+    let state = fields.next().ok_or_else(malformed)?;
+    if matches!(state, "Z" | "X") {
+        return Ok(None);
+    }
+    let start_time = fields
+        .nth(18)
+        .ok_or_else(malformed)?
+        .parse()
+        .map_err(|_| malformed())?;
+    Ok(Some(start_time))
 }
 
 #[cfg(test)]
@@ -678,7 +830,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_records_require_persisted_exit_and_acquire_tokens_on_reservation() {
+    fn v1_leases_are_migrated_as_exited_holders_from_an_unknown_boot() {
         let (allocator, directory) = allocator();
         fs::create_dir_all(&directory).unwrap();
         let vmid = Ulid::generate();
@@ -691,27 +843,206 @@ mod tests {
             serde_json::to_vec(&legacy).unwrap(),
         )
         .unwrap();
-        drop(allocator.reserve_with_previous(vmid, None).unwrap_err());
-        drop(allocator.release_stopped(vmid).unwrap_err());
-        let mut stopped = legacy;
-        stopped["process_exited"] = serde_json::json!([vmid.to_string()]);
-        fs::write(
-            &allocator.registry_path,
-            serde_json::to_vec(&stopped).unwrap(),
-        )
-        .unwrap();
+        allocator.ensure_no_active_lease(vmid).unwrap();
         let reservation = allocator.reserve_with_previous(vmid, None).unwrap();
         assert_eq!(reservation.cid, 42);
+        assert_eq!(allocator.read_registry().unwrap().version, REGISTRY_VERSION);
         drop(allocator.release_stopped(vmid).unwrap_err());
         allocator.rollback(vmid, reservation).unwrap();
         assert!(allocator.release_stopped(vmid).unwrap());
+
         fs::write(
             &allocator.registry_path,
-            serde_json::to_vec(&stopped).unwrap(),
+            serde_json::to_vec(&legacy).unwrap(),
         )
         .unwrap();
         assert!(allocator.release_stopped(vmid).unwrap());
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn unsupported_registry_versions_are_rejected() {
+        let (allocator, directory) = allocator();
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(
+            &allocator.registry_path,
+            br#"{ "version": 3, "assignments": {} }"#,
+        )
+        .unwrap();
+        drop(
+            allocator
+                .ensure_no_active_lease(Ulid::generate())
+                .unwrap_err(),
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    fn fake_allocator() -> (VsockCidAllocator, std::sync::Arc<FakeHost>, PathBuf) {
+        let (mut allocator, directory) = allocator();
+        let host = std::sync::Arc::new(FakeHost::default());
+        "first-boot".clone_into(&mut host.boot_id.lock().unwrap());
+        allocator.fake_host = Some(std::sync::Arc::clone(&host));
+        (allocator, host, directory)
+    }
+
+    fn reboot(host: &FakeHost, boot_id: &str) {
+        boot_id.clone_into(&mut host.boot_id.lock().unwrap());
+    }
+
+    fn spawn_fake_vmm(host: &FakeHost, pid: u32, start_time: u64) {
+        host.process_start_times
+            .lock()
+            .unwrap()
+            .insert(pid, start_time);
+    }
+
+    fn reserve_with_recorded_vmm(
+        allocator: &VsockCidAllocator,
+        host: &FakeHost,
+        vmid: Ulid,
+    ) -> VsockCidReservation {
+        let reservation = allocator.reserve_with_previous(vmid, Some(42)).unwrap();
+        spawn_fake_vmm(host, 1234, 99);
+        allocator
+            .record_vmm_process_owned(vmid, reservation.token, 1234)
+            .unwrap();
+        reservation
+    }
+
+    #[test]
+    fn lease_without_a_recorded_vmm_stays_active_until_the_host_reboots() {
+        let (allocator, host, directory) = fake_allocator();
+        let vmid = Ulid::generate();
+        reserve(&allocator, vmid, Some(42)).unwrap();
+        drop(allocator.ensure_no_active_lease(vmid).unwrap_err());
+        drop(allocator.release_stopped(vmid).unwrap_err());
+
+        reboot(&host, "second-boot");
+        allocator.ensure_no_active_lease(vmid).unwrap();
+        assert_eq!(reserve(&allocator, vmid, None).unwrap(), 42);
+        drop(allocator.release_stopped(vmid).unwrap_err());
+        reboot(&host, "third-boot");
+        assert!(allocator.release_stopped(vmid).unwrap());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn lease_from_a_previous_boot_is_exited_even_if_its_pid_is_reused() {
+        let (allocator, host, directory) = fake_allocator();
+        let vmid = Ulid::generate();
+        reserve_with_recorded_vmm(&allocator, &host, vmid);
+        drop(allocator.ensure_no_active_lease(vmid).unwrap_err());
+
+        reboot(&host, "second-boot");
+        allocator.ensure_no_active_lease(vmid).unwrap();
+        assert!(allocator.release_stopped(vmid).unwrap());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn lease_with_a_dead_vmm_is_exited() {
+        let (allocator, host, directory) = fake_allocator();
+        let vmid = Ulid::generate();
+        reserve_with_recorded_vmm(&allocator, &host, vmid);
+        drop(allocator.reserve_with_previous(vmid, None).unwrap_err());
+
+        host.process_start_times.lock().unwrap().remove(&1234);
+        allocator.ensure_no_active_lease(vmid).unwrap();
+        let retry = allocator.reserve_with_previous(vmid, None).unwrap();
+        assert_eq!(retry.cid, 42);
+        assert_eq!(retry.previous_cid, Some(42));
+        assert!(retry.previous_process_exited);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn lease_with_a_live_vmm_and_matching_start_time_is_active() {
+        let (allocator, host, directory) = fake_allocator();
+        let vmid = Ulid::generate();
+        reserve_with_recorded_vmm(&allocator, &host, vmid);
+        drop(allocator.ensure_no_active_lease(vmid).unwrap_err());
+        drop(allocator.reserve_with_previous(vmid, None).unwrap_err());
+        drop(allocator.release_stopped(vmid).unwrap_err());
+        let holder = allocator.read_registry().unwrap().holders[&vmid.to_string()].clone();
+        assert_eq!(holder.boot_id, "first-boot");
+        assert_eq!(
+            holder.vmm,
+            Some(VmmProcess {
+                pid: 1234,
+                start_time: 99
+            })
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn lease_whose_pid_was_reused_by_another_process_is_exited() {
+        let (allocator, host, directory) = fake_allocator();
+        let vmid = Ulid::generate();
+        reserve_with_recorded_vmm(&allocator, &host, vmid);
+
+        spawn_fake_vmm(&host, 1234, 500);
+        allocator.ensure_no_active_lease(vmid).unwrap();
+        assert!(allocator.release_stopped(vmid).unwrap());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn recording_a_vmm_that_already_exited_marks_the_lease_exited() {
+        let (allocator, _host, directory) = fake_allocator();
+        let vmid = Ulid::generate();
+        let reservation = allocator.reserve_with_previous(vmid, Some(42)).unwrap();
+        allocator
+            .record_vmm_process_owned(vmid, reservation.token, 1234)
+            .unwrap();
+        allocator.ensure_no_active_lease(vmid).unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn stale_tokens_cannot_record_a_vmm_for_a_newer_lease() {
+        let (allocator, host, directory) = fake_allocator();
+        let vmid = Ulid::generate();
+        let first = allocator.reserve_with_previous(vmid, Some(42)).unwrap();
+        allocator
+            .mark_process_exited_owned(vmid, first.token)
+            .unwrap();
+        allocator.reserve_with_previous(vmid, Some(42)).unwrap();
+        spawn_fake_vmm(&host, 1234, 99);
+        drop(
+            allocator
+                .record_vmm_process_owned(vmid, first.token, 1234)
+                .unwrap_err(),
+        );
+        assert_eq!(
+            allocator.read_registry().unwrap().holders[&vmid.to_string()].vmm,
+            None
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn real_proc_reports_this_process_as_live_with_a_stable_start_time() {
+        let (allocator, directory) = allocator();
+        let pid = std::process::id();
+        let first = allocator.live_process_start_time(pid).unwrap();
+        assert!(first.is_some());
+        assert_eq!(allocator.live_process_start_time(pid).unwrap(), first);
+        assert_ne!(allocator.current_boot_id().unwrap(), "");
+        assert!(!directory.exists());
+    }
+
+    #[test]
+    fn stat_parsing_handles_hostile_comm_and_dead_states() {
+        let fields_before_start_time = (4..=21)
+            .map(|field| field.to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let running = format!("42 (cloud ) (hv) S {fields_before_start_time} 777 23 24");
+        assert_eq!(live_start_time_from_stat(&running).unwrap(), Some(777));
+        let zombie = running.replace(") S ", ") Z ");
+        assert_eq!(live_start_time_from_stat(&zombie).unwrap(), None);
+        drop(live_start_time_from_stat("42 (truncated) S 1 2").unwrap_err());
     }
 
     #[test]

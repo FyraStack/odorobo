@@ -4,7 +4,7 @@
 //! The manifest is the provider-neutral desired state exchanged with Odorobo;
 //! provider-specific configuration is produced by the driver.
 
-use std::{collections::BTreeMap, path::Path};
+use std::collections::BTreeMap;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize, de::Error as DeError};
@@ -47,8 +47,6 @@ pub enum ManifestError {
     EmptyCloudInitData,
     #[error("vsock guest CID must be between 3 and 4294967294 when explicitly provided")]
     InvalidVsockCid,
-    #[error("vsock requires a non-empty absolute socket path")]
-    InvalidVsockSocket,
     #[error("cloud-init vendor-data must not be empty")]
     EmptyCloudInitVendorData,
     #[error("affinity comparison for key {0} requires exactly one finite numeric value")]
@@ -231,16 +229,13 @@ impl DesiredState {
                 return Err(ManifestError::EmptyCloudInitVendorData);
             }
         }
-        if let Some(vsock) = &self.vsock {
-            if vsock
-                .guest_cid
-                .is_some_and(|cid| !(3..u32::MAX).contains(&cid))
-            {
-                return Err(ManifestError::InvalidVsockCid);
-            }
-            if vsock.socket.trim().is_empty() || !Path::new(&vsock.socket).is_absolute() {
-                return Err(ManifestError::InvalidVsockSocket);
-            }
+        if self
+            .vsock
+            .as_ref()
+            .and_then(|vsock| vsock.guest_cid)
+            .is_some_and(|cid| !(3..u32::MAX).contains(&cid))
+        {
+            return Err(ManifestError::InvalidVsockCid);
         }
         Ok(())
     }
@@ -382,7 +377,6 @@ pub struct Vsock {
     /// optional guest CID. If it's left out, the agent picks one and saves it
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guest_cid: Option<u32>,
-    pub socket: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
@@ -405,6 +399,9 @@ pub struct ObservedState {
     /// inspection and migration, but it isn't a hard placement requirement
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vsock_guest_cid: Option<u32>,
+    /// host-side unix socket Cloud Hypervisor proxies guest vsock connections through
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vsock_socket: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
@@ -594,7 +591,6 @@ mod tests {
         let mut manifest = minimal_manifest();
         manifest.desired.vsock = Some(Vsock {
             guest_cid: Some(42),
-            socket: "/run/odorobo/vsock.sock".to_owned(),
         });
         assert_eq!(manifest.validate(), Ok(()));
 
@@ -614,18 +610,13 @@ mod tests {
             .guest_cid = Some(u32::MAX);
         assert_eq!(manifest.validate(), Err(ManifestError::InvalidVsockCid));
 
-        let vsock = manifest.desired.vsock.as_mut().expect("vsock exists");
-        vsock.guest_cid = Some(42);
-        vsock.socket = "  ".to_owned();
-        assert_eq!(manifest.validate(), Err(ManifestError::InvalidVsockSocket));
-
         manifest
             .desired
             .vsock
             .as_mut()
             .expect("vsock exists")
-            .socket = "relative.sock".to_owned();
-        assert_eq!(manifest.validate(), Err(ManifestError::InvalidVsockSocket));
+            .guest_cid = None;
+        assert_eq!(manifest.validate(), Ok(()));
 
         manifest.desired.vsock = None;
         manifest.desired.metadata.name = "  ".to_owned();

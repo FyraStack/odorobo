@@ -1,5 +1,6 @@
 use super::{
-    CachedActorKind, CachedVMActor, SchedulerActor, VmLifecycle, VmPlacement, VmTombstone,
+    CachedActorKind, CachedVMActor, CreateDispatchOutcome, DeleteAttempt, SchedulerActor,
+    VmLifecycle, VmPlacement, VmTombstone,
     scheduling::{
         affinity_delta, evaluate_affinity_rule, evaluate_table_value, has_capacity,
         pending_resources_for_agent,
@@ -336,6 +337,7 @@ fn vm_cleanup_unplaces_vm_without_another_discovered_actor() {
         vm_effective_manifests: AHashMap::new(),
         vm_tombstones: AHashMap::new(),
         known_agent_refs: AHashMap::new(),
+        delete_owner_last_seen: AHashMap::new(),
         vm_delete_targets: AHashMap::new(),
         vm_placements: AHashMap::from([(
             vmid,
@@ -394,32 +396,247 @@ fn failed_create_rolls_back_state_without_an_actor() {
     assert!(!data_cache.contains_key(&vmid));
 }
 
+fn assert_admission_error(
+    scheduler: &SchedulerActor,
+    vmid: Ulid,
+    config: &VmManifest,
+    expected: &str,
+) {
+    let Err(error) = scheduler.admit_create(vmid, config) else {
+        panic!("create for {vmid} was admitted, expected an error containing {expected:?}");
+    };
+    assert!(
+        error.to_string().contains(expected),
+        "unexpected admission error: {error}"
+    );
+}
+
+fn reject_create(scheduler: &mut SchedulerActor, vmid: Ulid, agent: super::ActorId) {
+    scheduler.record_create_dispatch(vmid, agent, CreateDispatchOutcome::Rejected);
+    SchedulerActor::rollback_failed_create(
+        vmid,
+        false,
+        None,
+        &mut scheduler.vm_actorid_ulid_map,
+        &mut scheduler.vm_manifests,
+        &mut scheduler.vm_effective_manifests,
+        &mut scheduler.vm_placements,
+        &mut scheduler.vm_data_cache,
+    );
+}
+
 #[test]
 fn settled_failed_create_cleanup_allows_corrected_recreate() {
     let vmid = Ulid::generate();
-    let owner = super::VmDeleteOwner::agent(super::ActorId::new(1));
+    let agent = super::ActorId::new_with_peer_id(1, libp2p::PeerId::random());
+    let rejected = test_manifest(1, 1);
+    let corrected = test_manifest(2, 1);
     let mut scheduler = empty_scheduler();
-    scheduler.remember_vm_delete_owner(vmid, owner);
+    scheduler.reserve_create(vmid, rejected.clone(), agent);
+    assert_admission_error(&scheduler, vmid, &corrected, "conflicting");
 
-    scheduler.settle_failed_create_cleanup(vmid, owner, true, true);
+    reject_create(&mut scheduler, vmid, agent);
+    scheduler.settle_failed_create_cleanup(vmid, super::VmDeleteOwner::agent(agent), true);
 
     assert!(!scheduler.vm_delete_targets.contains_key(&vmid));
-    assert_ne!(
-        scheduler.vm_tombstones.get(&vmid),
-        Some(&VmTombstone::DeleteCleanupPending)
-    );
-    assert!(!scheduler.create_is_confirmed(vmid));
+    assert!(!scheduler.vm_tombstones.contains_key(&vmid));
+    assert!(!scheduler.vm_placements.contains_key(&vmid));
+    assert!(matches!(scheduler.admit_create(vmid, &corrected), Ok(None)));
+    assert!(matches!(scheduler.admit_create(vmid, &rejected), Ok(None)));
 }
 
 #[test]
 fn uncertain_failed_create_cleanup_retains_owner_and_blocks_recreate() {
     let vmid = Ulid::generate();
-    let owner = super::VmDeleteOwner::agent(super::ActorId::new(1));
+    let agent = super::ActorId::new_with_peer_id(1, libp2p::PeerId::random());
+    let owner = super::VmDeleteOwner::agent(agent);
+    let mut scheduler = empty_scheduler();
+    scheduler.reserve_create(vmid, test_manifest(1, 1), agent);
+
+    reject_create(&mut scheduler, vmid, agent);
+    scheduler.settle_failed_create_cleanup(vmid, owner, false);
+
+    assert!(!scheduler.vm_delete_targets[&vmid][&owner].confirmed);
+    assert_eq!(
+        scheduler.vm_tombstones.get(&vmid),
+        Some(&VmTombstone::DeleteCleanupPending)
+    );
+    assert_admission_error(&scheduler, vmid, &test_manifest(1, 1), "cleanup is pending");
+}
+
+#[test]
+fn failed_dispatch_does_not_leave_a_delete_owner() {
+    let vmid = Ulid::generate();
+    let agent = super::ActorId::new_with_peer_id(1, libp2p::PeerId::random());
+    let mut scheduler = empty_scheduler();
+    scheduler.vm_manifests.insert(vmid, test_manifest(1, 1));
+
+    scheduler.reserve_pending_placement(vmid, agent);
+    scheduler.settle_reconcile_dispatch(vmid, agent, false);
+    assert!(!scheduler.vm_delete_targets.contains_key(&vmid));
+    assert!(scheduler.vm_placements[&vmid].is_empty());
+    assert!(!scheduler.vm_data_cache.contains_key(&vmid));
+
+    scheduler.reserve_create(vmid, test_manifest(1, 1), agent);
+    scheduler.record_create_dispatch(vmid, agent, CreateDispatchOutcome::Rejected);
+    assert!(!scheduler.vm_delete_targets.contains_key(&vmid));
+}
+
+#[test]
+fn accepted_or_possibly_accepted_dispatch_records_an_owner() {
+    let owner_peer = libp2p::PeerId::random();
+    let agent = super::ActorId::new_with_peer_id(1, owner_peer);
+    let mut scheduler = empty_scheduler();
+
+    let reconciled = Ulid::generate();
+    scheduler
+        .vm_manifests
+        .insert(reconciled, test_manifest(1, 1));
+    scheduler.reserve_pending_placement(reconciled, agent);
+    scheduler.settle_reconcile_dispatch(reconciled, agent, true);
+    assert!(
+        scheduler.vm_delete_targets[&reconciled]
+            .contains_key(&super::VmDeleteOwner::Peer(owner_peer))
+    );
+
+    let timed_out = Ulid::generate();
+    scheduler.record_create_dispatch(timed_out, agent, CreateDispatchOutcome::OutcomeUnknown);
+    assert!(scheduler.vm_delete_targets.contains_key(&timed_out));
+
+    let accepted = Ulid::generate();
+    let vm_actor = super::ActorId::new_with_peer_id(2, owner_peer);
+    scheduler.record_create_dispatch(
+        accepted,
+        agent,
+        CreateDispatchOutcome::Accepted {
+            vm_actor: Some(vm_actor),
+        },
+    );
+    assert_eq!(scheduler.vm_delete_targets[&accepted].len(), 1);
+    assert_eq!(scheduler.vm_actorid_ulid_map[&vm_actor], accepted);
+}
+
+#[test]
+fn fan_out_without_responders_does_not_wedge_delete() {
+    let vmid = Ulid::generate();
+    let confirmed = super::VmDeleteOwner::agent(super::ActorId::new_with_peer_id(
+        1,
+        libp2p::PeerId::random(),
+    ));
+    let silent = super::VmDeleteOwner::agent(super::ActorId::new_with_peer_id(
+        2,
+        libp2p::PeerId::random(),
+    ));
+    let mut scheduler = empty_scheduler();
+    assert!(!scheduler.begin_vm_delete(vmid));
+
+    scheduler.record_delete_attempt(vmid, confirmed, &DeleteAttempt::Confirmed);
+    scheduler.record_delete_attempt(
+        vmid,
+        silent,
+        &DeleteAttempt::Failed("request timed out".to_owned()),
+    );
+    assert!(!scheduler.finish_vm_delete(vmid));
+    assert_admission_error(&scheduler, vmid, &test_manifest(1, 1), "cleanup is pending");
+
+    assert_eq!(
+        scheduler.forget_departed_delete_owners(Instant::now() + Duration::from_secs(1)),
+        Vec::<Ulid>::new()
+    );
+    let settled = scheduler.forget_departed_delete_owners(
+        Instant::now() + super::cache::DEPARTED_DELETE_OWNER_GRACE + Duration::from_secs(1),
+    );
+
+    assert_eq!(settled, vec![vmid]);
+    assert!(!scheduler.vm_delete_targets.contains_key(&vmid));
+    assert_eq!(
+        scheduler.vm_tombstones.get(&vmid),
+        Some(&VmTombstone::Deleted)
+    );
+    assert!(matches!(
+        scheduler.admit_create(vmid, &test_manifest(1, 1)),
+        Ok(None)
+    ));
+}
+
+#[test]
+fn fan_out_confirmations_complete_delete_without_lingering_owners() {
+    let vmid = Ulid::generate();
+    let mut scheduler = empty_scheduler();
+    scheduler.begin_vm_delete(vmid);
+    for id in 1..=3 {
+        let owner = super::VmDeleteOwner::agent(super::ActorId::new_with_peer_id(
+            id,
+            libp2p::PeerId::random(),
+        ));
+        scheduler.record_delete_attempt(vmid, owner, &DeleteAttempt::Confirmed);
+    }
+    assert!(scheduler.finish_vm_delete(vmid));
+    assert!(!scheduler.vm_delete_targets.contains_key(&vmid));
+}
+
+#[test]
+fn departed_owner_is_forgotten_after_grace_and_delete_completes() {
+    let vmid = Ulid::generate();
+    let live_vmid = Ulid::generate();
+    let departed = super::VmDeleteOwner::agent(super::ActorId::new_with_peer_id(
+        1,
+        libp2p::PeerId::random(),
+    ));
+    let finished = super::VmDeleteOwner::agent(super::ActorId::new_with_peer_id(
+        2,
+        libp2p::PeerId::random(),
+    ));
+    let mut scheduler = empty_scheduler();
+    scheduler.remember_vm_delete_owner(vmid, departed);
+    scheduler.remember_vm_delete_owner(vmid, finished);
+    scheduler.remember_vm_delete_owner(live_vmid, departed);
+    scheduler.mark_delete_owner_seen(departed);
+    let last_seen = scheduler.delete_owner_last_seen[&departed];
+
+    scheduler.begin_vm_delete(vmid);
+    scheduler.acknowledge_vm_delete_owner(vmid, finished);
+    assert!(!scheduler.finish_vm_delete(vmid));
+
+    let within_grace = last_seen
+        + super::cache::DEPARTED_DELETE_OWNER_GRACE.saturating_sub(Duration::from_secs(1));
+    assert_eq!(
+        scheduler.forget_departed_delete_owners(within_grace),
+        Vec::<Ulid>::new()
+    );
+    assert!(scheduler.vm_delete_targets[&vmid].contains_key(&departed));
+
+    let past_grace =
+        Instant::now() + super::cache::DEPARTED_DELETE_OWNER_GRACE + Duration::from_secs(1);
+    assert_eq!(
+        scheduler.forget_departed_delete_owners(past_grace),
+        vec![vmid]
+    );
+    assert!(!scheduler.vm_delete_targets.contains_key(&vmid));
+    assert_eq!(
+        scheduler.vm_tombstones.get(&vmid),
+        Some(&VmTombstone::Deleted)
+    );
+    assert!(scheduler.vm_delete_targets[&live_vmid].contains_key(&departed));
+}
+
+#[test]
+fn recently_seen_owner_survives_the_grace_period() {
+    let vmid = Ulid::generate();
+    let owner = super::VmDeleteOwner::agent(super::ActorId::new_with_peer_id(
+        1,
+        libp2p::PeerId::random(),
+    ));
     let mut scheduler = empty_scheduler();
     scheduler.remember_vm_delete_owner(vmid, owner);
+    scheduler.begin_vm_delete(vmid);
+    let later = Instant::now() + super::cache::DEPARTED_DELETE_OWNER_GRACE;
+    scheduler.delete_owner_last_seen.insert(owner, later);
 
-    scheduler.settle_failed_create_cleanup(vmid, owner, true, false);
-
+    assert_eq!(
+        scheduler.forget_departed_delete_owners(later + Duration::from_secs(1)),
+        Vec::<Ulid>::new()
+    );
     assert!(scheduler.vm_delete_targets[&vmid].contains_key(&owner));
     assert_eq!(
         scheduler.vm_tombstones.get(&vmid),
@@ -500,6 +717,7 @@ fn explicit_stop_removes_vm_intent_and_actor_mapping() {
         vm_effective_manifests: AHashMap::new(),
         vm_tombstones: AHashMap::new(),
         known_agent_refs: AHashMap::new(),
+        delete_owner_last_seen: AHashMap::new(),
         vm_delete_targets: AHashMap::new(),
         vm_placements: AHashMap::from([(vmid, Vec::new())]),
         vm_data_cache: AHashMap::from([(vmid, vec![CachedVMActor { actor_ref: None }])]),
@@ -534,6 +752,7 @@ fn agent_cleanup_does_not_remove_unrelated_vm_state() {
         vm_effective_manifests: AHashMap::new(),
         vm_tombstones: AHashMap::new(),
         known_agent_refs: AHashMap::new(),
+        delete_owner_last_seen: AHashMap::new(),
         vm_delete_targets: AHashMap::new(),
         vm_placements: AHashMap::from([(
             vmid,
@@ -573,6 +792,7 @@ fn vm_cleanup_does_not_remove_unrelated_agent_state() {
         vm_effective_manifests: AHashMap::new(),
         vm_tombstones: AHashMap::new(),
         known_agent_refs: AHashMap::new(),
+        delete_owner_last_seen: AHashMap::new(),
         vm_delete_targets: AHashMap::new(),
         vm_placements: AHashMap::new(),
         vm_data_cache: AHashMap::from([(vmid, vec![CachedVMActor { actor_ref: None }])]),
@@ -599,6 +819,7 @@ fn empty_scheduler() -> SchedulerActor {
         vm_effective_manifests: AHashMap::new(),
         vm_tombstones: AHashMap::new(),
         known_agent_refs: AHashMap::new(),
+        delete_owner_last_seen: AHashMap::new(),
         vm_delete_targets: AHashMap::new(),
         vm_placements: AHashMap::new(),
         vm_data_cache: AHashMap::new(),
@@ -684,19 +905,23 @@ fn unrelated_success_cannot_complete_delete_and_failures_survive_retries() {
     let destination = super::VmDeleteOwner::agent(super::ActorId::new(2));
     let unrelated = super::VmDeleteOwner::agent(super::ActorId::new(3));
     let mut scheduler = empty_scheduler();
+    scheduler.vm_manifests.insert(vmid, test_manifest(1, 1));
     scheduler.remember_vm_delete_owner(vmid, source);
     scheduler.remember_vm_delete_owner(vmid, destination);
-    scheduler.remove_vm_intent(vmid);
-    scheduler
-        .vm_tombstones
-        .insert(vmid, VmTombstone::DeleteCleanupPending);
-    scheduler.acknowledge_vm_delete_owner(vmid, unrelated);
-    assert!(!scheduler.finish_vm_delete(vmid));
-    assert_eq!(scheduler.vm_delete_targets[&vmid].len(), 2);
 
-    scheduler.acknowledge_vm_delete_owner(vmid, source);
-    scheduler.remember_vm_delete_owner(vmid, source);
-    scheduler.remove_vm_intent(vmid);
+    assert!(!scheduler.begin_vm_delete(vmid));
+    scheduler.record_delete_attempt(vmid, unrelated, &DeleteAttempt::Confirmed);
+    scheduler.record_delete_attempt(vmid, source, &DeleteAttempt::Confirmed);
+    scheduler.record_delete_attempt(
+        vmid,
+        destination,
+        &DeleteAttempt::Failed("VM teardown failed".to_owned()),
+    );
+    assert!(scheduler.vm_delete_targets[&vmid][&unrelated].confirmed);
+    assert!(!scheduler.finish_vm_delete(vmid));
+    assert_admission_error(&scheduler, vmid, &test_manifest(1, 1), "cleanup is pending");
+
+    assert!(!scheduler.begin_vm_delete(vmid));
     assert!(scheduler.vm_delete_targets[&vmid][&source].confirmed);
     assert!(!scheduler.vm_delete_targets[&vmid][&destination].confirmed);
     assert!(!scheduler.finish_vm_delete(vmid));
@@ -704,13 +929,15 @@ fn unrelated_success_cannot_complete_delete_and_failures_survive_retries() {
         scheduler.vm_tombstones.get(&vmid),
         Some(&VmTombstone::DeleteCleanupPending)
     );
-    scheduler.acknowledge_vm_delete_owner(vmid, destination);
+
+    scheduler.record_delete_attempt(vmid, destination, &DeleteAttempt::Confirmed);
     assert!(scheduler.finish_vm_delete(vmid));
     assert!(!scheduler.vm_delete_targets.contains_key(&vmid));
     assert_eq!(
         scheduler.vm_tombstones.get(&vmid),
         Some(&VmTombstone::Deleted)
     );
+    assert!(scheduler.begin_vm_delete(vmid));
 }
 
 #[test]

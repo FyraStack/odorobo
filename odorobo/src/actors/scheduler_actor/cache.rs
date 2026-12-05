@@ -5,21 +5,26 @@ use std::time::{Duration, Instant};
 use crate::messages::agent::AgentStatus;
 use ahash::{AHashMap, AHashSet};
 use kameo::prelude::*;
-use tracing::trace;
+use stable_eyre::{Report, eyre::eyre};
+use tracing::{trace, warn};
 use ulid::Ulid;
 
 use crate::actors::agent_actor::AgentActor;
-use crate::manifest::VmManifest;
+use crate::manifest::{VmManifest, same_create_intent};
+use crate::messages::vm::CreateVMReply;
 
 use super::{
-    CachedVMActor, SchedulerActor, VmDeleteOwner, VmDeleteTarget, VmLifecycle, VmPlacement,
-    VmTombstone,
+    CachedVMActor, CreateDispatchOutcome, DeleteAttempt, SchedulerActor, VmDeleteOwner,
+    VmDeleteTarget, VmLifecycle, VmPlacement, VmTombstone,
 };
 
 // Pending creates are given time to appear in an agent status update.
 const UNRESOLVED_VM_CACHE_TIMEOUT: Duration = Duration::from_secs(120);
 // Previously observed VMs are expired promptly when repeated status updates omit them.
 const UNCONFIRMED_RUNNING_PLACEMENT_TIMEOUT: Duration = Duration::from_secs(30);
+// a peer we haven't heard from in this long gets dropped from pending deletes so they can finish.
+// it might still be running the VM, which is why forgetting it logs a warning
+pub(super) const DEPARTED_DELETE_OWNER_GRACE: Duration = Duration::from_secs(300);
 
 impl SchedulerActor {
     /// Releases excess allocation once an entry list no longer represents migration.
@@ -162,9 +167,10 @@ impl SchedulerActor {
             .entry(vmid)
             .or_default()
             .entry(owner)
-            .or_insert(VmDeleteTarget {
+            .or_insert_with(|| VmDeleteTarget {
                 actor_ref: None,
                 confirmed: false,
+                recorded_at: Instant::now(),
             });
         if target.actor_ref.is_none() {
             target.actor_ref = agent;
@@ -250,34 +256,184 @@ impl SchedulerActor {
             })
     }
 
+    pub(super) fn admit_create(
+        &self,
+        vmid: Ulid,
+        config: &VmManifest,
+    ) -> Result<Option<CreateVMReply>, Report> {
+        if self.vm_tombstones.get(&vmid) == Some(&VmTombstone::DeleteCleanupPending) {
+            return Err(eyre!(
+                "VM deletion cleanup is pending; retry deletion before recreating it"
+            ));
+        }
+        let Some(existing) = self.vm_manifests.get(&vmid) else {
+            return Ok(None);
+        };
+        let effective = self.vm_effective_manifests.get(&vmid);
+        let matches_intent = same_create_intent(existing, config)
+            || effective.is_some_and(|effective| same_create_intent(effective, config));
+        if !matches_intent {
+            return Err(eyre!("conflicting create request for existing VM ID"));
+        }
+        if !self.create_is_confirmed(vmid) {
+            return Err(eyre!(
+                "create outcome is unknown; VM creation is pending agent acceptance or discovery"
+            ));
+        }
+        let actor_id = self
+            .vm_actorid_ulid_map
+            .iter()
+            .find_map(|(actor_id, mapped)| (*mapped == vmid).then(|| actor_id.to_bytes()));
+        Ok(Some(CreateVMReply {
+            config: Some(effective.unwrap_or(existing).clone()),
+            actor_id,
+            error: None,
+        }))
+    }
+
+    pub(super) fn reserve_pending_placement(&mut self, vmid: Ulid, agent_id: ActorId) {
+        self.vm_placements
+            .entry(vmid)
+            .or_default()
+            .push(VmPlacement {
+                agent_id,
+                lifecycle: VmLifecycle::Pending,
+                created_at: Instant::now(),
+                last_confirmed_at: None,
+            });
+        self.vm_data_cache
+            .entry(vmid)
+            .or_default()
+            .push(CachedVMActor { actor_ref: None });
+    }
+
+    pub(super) fn reserve_create(&mut self, vmid: Ulid, config: VmManifest, agent_id: ActorId) {
+        self.vm_tombstones.remove(&vmid);
+        self.vm_manifests.insert(vmid, config);
+        self.reserve_pending_placement(vmid, agent_id);
+        self.invalidate_pending_resources();
+    }
+
+    pub(super) fn record_create_dispatch(
+        &mut self,
+        vmid: Ulid,
+        agent_id: ActorId,
+        outcome: CreateDispatchOutcome,
+    ) {
+        match outcome {
+            CreateDispatchOutcome::Accepted { vm_actor } => {
+                self.remember_vm_delete_owner(vmid, VmDeleteOwner::agent(agent_id));
+                if let Some(vm_actor) = vm_actor {
+                    self.remember_vm_delete_owner(vmid, VmDeleteOwner::vm(vm_actor));
+                    self.vm_actorid_ulid_map.insert(vm_actor, vmid);
+                }
+            }
+            // the agent might've created it and only the reply got lost, so keep it as a possible owner
+            CreateDispatchOutcome::OutcomeUnknown => {
+                self.remember_vm_delete_owner(vmid, VmDeleteOwner::agent(agent_id));
+            }
+            CreateDispatchOutcome::Rejected => {}
+        }
+    }
+
+    pub(super) fn settle_reconcile_dispatch(
+        &mut self,
+        vmid: Ulid,
+        agent_id: ActorId,
+        dispatched: bool,
+    ) {
+        if dispatched {
+            self.record_create_dispatch(vmid, agent_id, CreateDispatchOutcome::OutcomeUnknown);
+        } else {
+            self.vm_placements.insert(vmid, Vec::new());
+            self.vm_data_cache.remove(&vmid);
+        }
+        self.invalidate_pending_resources();
+    }
+
     pub(super) fn settle_failed_create_cleanup(
         &mut self,
         vmid: Ulid,
         owner: VmDeleteOwner,
-        owner_was_new: bool,
         cleanup_confirmed: bool,
     ) {
         if !cleanup_confirmed {
+            self.remember_vm_delete_owner(vmid, owner);
             self.vm_tombstones
                 .insert(vmid, VmTombstone::DeleteCleanupPending);
             return;
         }
 
-        if owner_was_new {
-            if let Some(targets) = self.vm_delete_targets.get_mut(&vmid) {
-                targets.remove(&owner);
-                if targets.is_empty() {
-                    self.vm_delete_targets.remove(&vmid);
-                }
-            }
-        } else {
-            self.acknowledge_vm_delete_owner(vmid, owner);
-        }
-
+        self.acknowledge_vm_delete_owner(vmid, owner);
         if !self.finish_vm_delete(vmid) && self.vm_delete_targets.contains_key(&vmid) {
             self.vm_tombstones
                 .insert(vmid, VmTombstone::DeleteCleanupPending);
         }
+    }
+
+    pub(super) fn mark_delete_owner_seen(&mut self, owner: VmDeleteOwner) {
+        self.delete_owner_last_seen.insert(owner, Instant::now());
+    }
+
+    pub(super) fn begin_vm_delete(&mut self, vmid: Ulid) -> bool {
+        let already_deleted = self.vm_tombstones.get(&vmid) == Some(&VmTombstone::Deleted)
+            && !self.vm_delete_targets.contains_key(&vmid);
+        self.remove_vm_intent(vmid);
+        self.vm_tombstones
+            .insert(vmid, VmTombstone::DeleteCleanupPending);
+        already_deleted
+    }
+
+    pub(super) fn record_delete_attempt(
+        &mut self,
+        vmid: Ulid,
+        owner: VmDeleteOwner,
+        attempt: &DeleteAttempt,
+    ) {
+        self.remember_vm_delete_owner(vmid, owner);
+        if *attempt == DeleteAttempt::Confirmed {
+            self.acknowledge_vm_delete_owner(vmid, owner);
+        }
+    }
+
+    pub(super) fn forget_departed_delete_owners(&mut self, now: Instant) -> Vec<Ulid> {
+        let live_owners: AHashSet<_> = self
+            .agent_data_cache
+            .keys()
+            .map(|agent_id| VmDeleteOwner::agent(*agent_id))
+            .collect();
+        let mut settled = Vec::new();
+        for (vmid, targets) in &mut self.vm_delete_targets {
+            if self.vm_tombstones.get(vmid) != Some(&VmTombstone::DeleteCleanupPending) {
+                continue;
+            }
+            let owners_before = targets.len();
+            targets.retain(|owner, target| {
+                let last_alive = self
+                    .delete_owner_last_seen
+                    .get(owner)
+                    .map_or(target.recorded_at, |seen| (*seen).max(target.recorded_at));
+                let departed = !target.confirmed
+                    && !live_owners.contains(owner)
+                    && now.saturating_duration_since(last_alive) >= DEPARTED_DELETE_OWNER_GRACE;
+                if departed {
+                    warn!(
+                        vm_id = %vmid,
+                        ?owner,
+                        "forgetting departed delete owner, the VM may still be running on that peer"
+                    );
+                }
+                !departed
+            });
+            if targets.len() < owners_before && targets.values().all(|target| target.confirmed) {
+                settled.push(*vmid);
+            }
+        }
+        for vmid in &settled {
+            self.vm_delete_targets.remove(vmid);
+            self.vm_tombstones.insert(*vmid, VmTombstone::Deleted);
+        }
+        settled
     }
 
     pub(super) fn acknowledge_vm_delete_owner(&mut self, vmid: Ulid, owner: VmDeleteOwner) {

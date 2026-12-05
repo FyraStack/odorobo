@@ -44,18 +44,21 @@ Odorobo should provision. It contains:
 - `cloud_init`: paired NoCloud user-data and meta-data, plus optional
   vendor-data. The Cloud Hypervisor driver attaches them as a read-only
   `CIDATA` seed disk.
-- `vsock`: optional guest CID and the host-side socket path. If the CID is
-  omitted, the node-local agent allocates one and reports it under
-  `observed.vsock_guest_cid`, leaving `desired.vsock.guest_cid` unset so another
-  node can allocate its own. A requested CID that's already in use on the node
-  fails creation.
+- `vsock`: optional guest CID. If it's omitted, the node-local agent allocates
+  one and reports it under `observed.vsock_guest_cid`, leaving
+  `desired.vsock.guest_cid` unset so another node can allocate its own. A
+  requested CID that's already in use on the node fails creation. The host-side
+  socket isn't part of the manifest. The driver derives it and reports it as
+  `observed.vsock_socket`.
 
 See [guest provisioning](provisioning.md) for guest requirements, CID leases,
 and migration limits.
 
 `observed` is reported by Odorobo and is never used as desired input. It records
 status, the node currently running the VM, the provider's runtime state, an
-error message when applicable, and the effective node-local vsock guest CID.
+error message when applicable, and the effective node-local vsock guest CID and
+host-side vsock socket path (`vsock_socket`), which the driver always places in
+the VM runtime directory.
 Cloud Hypervisor configuration and generated paths are observed/driver-owned
 implementation details, not manifest fields.
 
@@ -78,8 +81,7 @@ non-zero vCPUs and memory, and satisfy these relationships:
 - Cloud-init must provide non-empty user-data and meta-data together, and
   vendor-data, if present, must not be empty. Keep the snippets well under
   1 MiB, the actor request limit for the whole manifest.
-- An explicit vsock guest CID must be between 3 and 4294967294. The socket must
-  be an absolute path.
+- An explicit vsock guest CID must be between 3 and 4294967294.
 
 Invalid field combinations are rejected during deserialization, as are unknown
 fields, rather than silently interpreted. New fields should be added in a future manifest version when they
@@ -122,7 +124,7 @@ For example:
     "networks": [],
     "placement": {},
     "boot": { "start": true },
-    "vsock": { "guest_cid": 42, "socket": "/run/odorobo/vms/vm/vsock.sock" }
+    "vsock": { "guest_cid": 42 }
   }
 }
 ```

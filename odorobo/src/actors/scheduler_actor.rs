@@ -166,6 +166,20 @@ impl VmDeleteOwner {
 struct VmDeleteTarget {
     actor_ref: Option<RemoteActorRef<AgentActor>>,
     confirmed: bool,
+    recorded_at: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CreateDispatchOutcome {
+    Accepted { vm_actor: Option<ActorId> },
+    OutcomeUnknown,
+    Rejected,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DeleteAttempt {
+    Confirmed,
+    Failed(String),
 }
 
 /// An eventually consistent, in-memory VM scheduler.
@@ -186,6 +200,7 @@ pub struct SchedulerActor {
     pub vm_effective_manifests: AHashMap<Ulid, VmManifest>,
     vm_tombstones: AHashMap<Ulid, VmTombstone>,
     known_agent_refs: AHashMap<VmDeleteOwner, RemoteActorRef<AgentActor>>,
+    delete_owner_last_seen: AHashMap<VmDeleteOwner, Instant>,
     vm_delete_targets: AHashMap<Ulid, AHashMap<VmDeleteOwner, VmDeleteTarget>>,
     /// Desired and observed VM placements; multiple entries allow migration.
     pub vm_placements: AHashMap<Ulid, Vec<VmPlacement>>,

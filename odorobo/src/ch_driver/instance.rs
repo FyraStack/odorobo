@@ -32,6 +32,10 @@ use super::{actor::FailedStartupCleanup, api::call_request};
 
 pub const CONFIG_FILE_NAME: &str = "config.json";
 const SOCKET_FILE_NAME: &str = "ch.sock";
+const CONSOLE_SOCKET_FILE_NAME: &str = "console.sock";
+const VSOCK_SOCKET_FILE_NAME: &str = "vsock.sock";
+const API_SOCKET_ATTEMPTS: u32 = 31;
+const API_SOCKET_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 pub const VMS_DIR_NAME: &str = "vms";
 pub type ConsoleStream = std::fs::File;
 
@@ -61,6 +65,17 @@ impl std::fmt::Debug for VMInstance {
 #[derive(Debug, Error)]
 #[error("failed to confirm VMM process exit after startup failure: {0}")]
 pub struct UnconfirmedProcessExit(std::io::Error);
+
+#[derive(Debug, Error)]
+#[error(
+    "Cloud Hypervisor API socket {} is already served by another VMM (pid {}); refusing to start over it or touch its runtime state",
+    socket.display(),
+    pid.map_or_else(|| "unknown".to_owned(), |pid| pid.to_string())
+)]
+pub struct ApiSocketOwnedByAnotherVmm {
+    socket: PathBuf,
+    pid: Option<i64>,
+}
 
 #[derive(Debug, Error)]
 pub enum ChApiError {
@@ -312,7 +327,15 @@ impl VMInstance {
 
     /// Returns the configured UNIX socket path for this VM's serial console.
     pub fn console_socket_path(&self) -> PathBuf {
-        self.runtime_dir().join("console.sock")
+        self.runtime_dir().join(CONSOLE_SOCKET_FILE_NAME)
+    }
+
+    pub fn vsock_socket_path_in(runtime_dir: &Path) -> PathBuf {
+        runtime_dir.join(VSOCK_SOCKET_FILE_NAME)
+    }
+
+    pub async fn claim_runtime_dir(id: &str) -> Result<()> {
+        claim_runtime_dir_at(&Self::runtime_dir_for(id)).await
     }
 
     /// Opens the PTY console device for this VM and returns a connected stream.
@@ -388,67 +411,85 @@ impl VMInstance {
     /// callers can create a stopped VM without changing its provider config.
     /// The socket is polled for up to roughly 30 seconds before failing.
     #[tracing::instrument(skip_all)]
-    pub async fn spawn(
+    pub async fn spawn<F: FnOnce(u32)>(
         id: &str,
         vm_config: Option<VmConfig>,
         boot: bool,
         transformer: Option<TransformChain>,
+        on_vmm_spawned: F,
     ) -> Result<Self> {
-        let ch_socket_path = Self::runtime_dir_for(id).join(SOCKET_FILE_NAME);
+        let runtime_dir = Self::runtime_dir_for(id);
+        let ch_socket_path = runtime_dir.join(SOCKET_FILE_NAME);
         info!(?ch_socket_path, "Spawning VM");
-        // make sure socket path parent exists
-        if !ch_socket_path.parent().unwrap().exists() {
-            std::fs::create_dir_all(ch_socket_path.parent().unwrap())?;
-        }
+        fs::create_dir_all(&runtime_dir)?;
         let ch_process = tokio::process::Command::new("cloud-hypervisor")
             .arg("--api-socket")
             .arg(&ch_socket_path)
             .kill_on_drop(true)
             .spawn()?;
+        if let Some(pid) = ch_process.id() {
+            on_vmm_spawned(pid);
+        }
         let mut instance = Self::new(id, ch_socket_path, transformer, Some(ch_process));
 
-        const MAX_ATTEMPTS: u32 = 31;
-        for attempt in 0..MAX_ATTEMPTS {
-            info!(vm_id = id, attempt, "Checking if CH socket is available");
-            if matches!(
-                tokio::time::timeout(
-                    std::time::Duration::from_millis(500),
-                    instance.conn().vmm_ping_get()
-                )
-                .await,
-                Ok(Ok(_))
-            ) {
-                info!(vm_id = id, "CH socket available");
-                if let Some(vm_config) = vm_config {
-                    info!(boot, ?vm_config, "Creating VM config");
-                    let create_result = tokio::time::timeout(
-                        std::time::Duration::from_secs(60),
-                        instance.create_config(vm_config, boot),
-                    )
-                    .await
-                    .unwrap_or_else(|_| Err(eyre!("VM creation timed out")));
-                    if let Err(error) = create_result {
-                        return Err(startup_failure_error(
-                            error,
-                            instance.cleanup_failed_start().await,
-                        ));
-                    }
-                }
-                return Ok(instance);
-            }
-
-            if attempt < MAX_ATTEMPTS - 1 {
-                tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
+        if let Err(error) = instance
+            .wait_for_api_socket(API_SOCKET_ATTEMPTS, API_SOCKET_RETRY_INTERVAL)
+            .await
+        {
+            return Err(startup_failure_error(
+                error,
+                instance.cleanup_failed_start().await,
+            ));
+        }
+        if let Some(vm_config) = vm_config {
+            info!(boot, ?vm_config, "Creating VM config");
+            let create_result = tokio::time::timeout(
+                std::time::Duration::from_secs(60),
+                instance.create_config(vm_config, boot),
+            )
+            .await
+            .unwrap_or_else(|_| Err(eyre!("VM creation timed out")));
+            if let Err(error) = create_result {
+                return Err(startup_failure_error(
+                    error,
+                    instance.cleanup_failed_start().await,
+                ));
             }
         }
+        Ok(instance)
+    }
 
-        Err(startup_failure_error(
-            eyre!(
-                "CH socket not available after {} attempts for VM {}",
-                MAX_ATTEMPTS,
-                id
-            ),
-            instance.cleanup_failed_start().await,
+    async fn wait_for_api_socket(
+        &mut self,
+        attempts: u32,
+        retry_interval: std::time::Duration,
+    ) -> Result<()> {
+        for attempt in 0..attempts {
+            if let Some(child) = self.child_process.as_mut()
+                && let Some(status) = child
+                    .try_wait()
+                    .wrap_err("failed to check Cloud Hypervisor process status")?
+            {
+                return Err(eyre!(
+                    "Cloud Hypervisor exited during startup of VM {} with {status}",
+                    self.vm_id()
+                ));
+            }
+            info!(
+                vm_id = self.vm_id(),
+                attempt, "Checking if CH socket is available"
+            );
+            if ping_api_socket(&self.ch_socket_path).await.is_some() {
+                info!(vm_id = self.vm_id(), "CH socket available");
+                return Ok(());
+            }
+            if attempt.saturating_add(1) < attempts {
+                tokio::time::sleep(retry_interval).await;
+            }
+        }
+        Err(eyre!(
+            "CH socket not available after {attempts} attempts for VM {}",
+            self.vm_id()
         ))
     }
 
@@ -681,6 +722,43 @@ fn startup_failure_error(startup_error: Report, cleanup_result: Result<()>) -> R
             }
         }
     }
+}
+
+async fn ping_api_socket(socket: &Path) -> Option<VmmPingResponse> {
+    let client = cloud_hypervisor_client::socket_based_api_client(socket);
+    tokio::time::timeout(std::time::Duration::from_millis(500), client.vmm_ping_get())
+        .await
+        .ok()?
+        .ok()
+}
+
+async fn claim_runtime_dir_at(runtime_dir: &Path) -> Result<()> {
+    let ch_socket_path = runtime_dir.join(SOCKET_FILE_NAME);
+    if ch_socket_path.try_exists()?
+        && let Some(ping) = ping_api_socket(&ch_socket_path).await
+    {
+        return Err(Report::new(ApiSocketOwnedByAnotherVmm {
+            socket: ch_socket_path,
+            pid: ping.pid,
+        }));
+    }
+    for socket in [
+        SOCKET_FILE_NAME,
+        CONSOLE_SOCKET_FILE_NAME,
+        VSOCK_SOCKET_FILE_NAME,
+    ] {
+        match fs::remove_file(runtime_dir.join(socket)) {
+            Ok(()) => debug!(?runtime_dir, socket, "removed stale VM socket"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).wrap_err(eyre!(
+                    "failed to remove stale {socket} in {}",
+                    runtime_dir.display()
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn remove_runtime_directory(runtime_dir: &Path, vmid: &str) -> Result<()> {
@@ -932,6 +1010,83 @@ mod tests {
         .unwrap();
         server.abort();
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    async fn answer_one_ping(listener: UnixListener) {
+        let (mut connection, _) = listener.accept().await.unwrap();
+        let mut request = [0; 4096];
+        let read = connection.read(&mut request).await.unwrap();
+        assert!(read > 0);
+        let body = r#"{"version":"orphan","pid":4242}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        connection.write_all(response.as_bytes()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn claim_refuses_a_live_api_socket_without_touching_runtime_state() {
+        let runtime_dir =
+            std::env::temp_dir().join(format!("odorobo-claim-live-{}", Ulid::generate()));
+        std::fs::create_dir_all(&runtime_dir).unwrap();
+        let listener = UnixListener::bind(runtime_dir.join(super::SOCKET_FILE_NAME)).unwrap();
+        let vsock_socket = VMInstance::vsock_socket_path_in(&runtime_dir);
+        std::fs::write(&vsock_socket, "orphan vsock").unwrap();
+        let server = tokio::spawn(answer_one_ping(listener));
+
+        let error = super::claim_runtime_dir_at(&runtime_dir).await.unwrap_err();
+        let owned = error
+            .downcast_ref::<super::ApiSocketOwnedByAnotherVmm>()
+            .unwrap();
+        assert_eq!(owned.pid, Some(4242));
+        assert!(runtime_dir.join(super::SOCKET_FILE_NAME).exists());
+        assert!(vsock_socket.exists());
+        server.await.unwrap();
+        std::fs::remove_dir_all(runtime_dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn claim_removes_stale_sockets_nobody_answers_on() {
+        let runtime_dir =
+            std::env::temp_dir().join(format!("odorobo-claim-stale-{}", Ulid::generate()));
+        std::fs::create_dir_all(&runtime_dir).unwrap();
+        drop(UnixListener::bind(runtime_dir.join(super::SOCKET_FILE_NAME)).unwrap());
+        drop(UnixListener::bind(runtime_dir.join(super::CONSOLE_SOCKET_FILE_NAME)).unwrap());
+        drop(UnixListener::bind(VMInstance::vsock_socket_path_in(&runtime_dir)).unwrap());
+        let seed = runtime_dir.join("cloud-init.img");
+        std::fs::write(&seed, "seed").unwrap();
+
+        super::claim_runtime_dir_at(&runtime_dir).await.unwrap();
+        assert!(!runtime_dir.join(super::SOCKET_FILE_NAME).exists());
+        assert!(!runtime_dir.join(super::CONSOLE_SOCKET_FILE_NAME).exists());
+        assert!(!VMInstance::vsock_socket_path_in(&runtime_dir).exists());
+        assert!(seed.exists());
+        std::fs::remove_dir_all(runtime_dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn api_socket_wait_fails_fast_when_the_vmm_exits() {
+        let directory = std::env::temp_dir().join(format!("odorobo-vmm-exit-{}", Ulid::generate()));
+        let child = tokio::process::Command::new("sh")
+            .args(["-c", "exit 3"])
+            .spawn()
+            .unwrap();
+        let mut instance = VMInstance::new(
+            &Ulid::generate().to_string(),
+            directory.join("ch.sock"),
+            Some(TransformChain::new()),
+            Some(child),
+        );
+        let error = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            instance.wait_for_api_socket(1000, std::time::Duration::from_millis(10)),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("exited during startup"));
+        assert!(format!("{error:#}").contains('3'));
     }
 
     #[test]

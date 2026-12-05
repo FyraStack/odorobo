@@ -12,7 +12,7 @@ use stable_eyre::{Result, eyre::eyre};
 use std::path::Path;
 
 use crate::{
-    ch_driver::cloud_init::create_seed_image,
+    ch_driver::{VMInstance, cloud_init::create_seed_image},
     manifest::{Storage, VmManifest},
 };
 
@@ -49,8 +49,6 @@ pub fn to_vm_config(manifest: &VmManifest, runtime_dir: &Path) -> Result<VmConfi
         })
         .collect::<Vec<_>>();
 
-    // Unlike cloud-init, vsock has a direct Cloud Hypervisor representation, so
-    // the declarative manifest fields can be passed through without a sidecar.
     let vsock = desired
         .vsock
         .as_ref()
@@ -60,7 +58,9 @@ pub fn to_vm_config(manifest: &VmManifest, runtime_dir: &Path) -> Result<VmConfi
                 .ok_or_else(|| eyre!("vsock guest CID was not allocated by the agent"))?;
             Ok(VsockConfig {
                 cid: i64::from(guest_cid),
-                socket: vsock.socket.clone(),
+                socket: VMInstance::vsock_socket_path_in(runtime_dir)
+                    .to_string_lossy()
+                    .into_owned(),
                 id: Some("odorobo-vsock".to_owned()),
                 ..Default::default()
             })
@@ -330,12 +330,12 @@ mod tests {
         let mut manifest = minimal();
         manifest.desired.vsock = Some(crate::manifest::Vsock {
             guest_cid: Some(42),
-            socket: "/run/odorobo/vsock.sock".to_owned(),
         });
-        let config = convert(&manifest).expect("vsock manifest converts");
+        let runtime_dir = Path::new("/run/odorobo/vms/vm");
+        let config = to_vm_config(&manifest, runtime_dir).expect("vsock manifest converts");
         let vsock = config.vsock.expect("vsock config");
         assert_eq!(vsock.cid, 42);
-        assert_eq!(vsock.socket, "/run/odorobo/vsock.sock");
+        assert_eq!(vsock.socket, "/run/odorobo/vms/vm/vsock.sock");
         assert_eq!(vsock.id.as_deref(), Some("odorobo-vsock"));
     }
 
@@ -397,7 +397,6 @@ mod tests {
         });
         manifest.desired.vsock = Some(crate::manifest::Vsock {
             guest_cid: Some(42),
-            socket: "/run/odorobo/vsock.sock".to_owned(),
         });
 
         let error =
@@ -436,10 +435,7 @@ mod tests {
     #[test]
     fn rejects_vsock_without_allocated_cid() {
         let mut manifest = minimal();
-        manifest.desired.vsock = Some(crate::manifest::Vsock {
-            guest_cid: None,
-            socket: "/run/odorobo/vsock.sock".to_owned(),
-        });
+        manifest.desired.vsock = Some(crate::manifest::Vsock { guest_cid: None });
         let error = convert(&manifest).expect_err("unallocated CID must not reach CH");
         assert!(error.to_string().contains("not allocated"));
     }

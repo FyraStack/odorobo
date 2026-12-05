@@ -26,12 +26,15 @@ in user-data, and keep them out of logs.
 
 `desired.vsock` adds a Cloud Hypervisor virtio-vsock device. The guest kernel
 needs `VSOCKETS` and `VIRTIO_VSOCKETS`, and a guest service has to listen on
-`AF_VSOCK`. Odorobo doesn't ship a guest agent. `socket` is a host-side Unix
-socket that Cloud Hypervisor proxies vsock connections through, not a path or
-port inside the guest. A host integration connects to it and speaks whatever
-protocol the guest service expects. The host is CID 2, guest CIDs 0–2 and
-`u32::MAX` are reserved, and Odorobo assigns guest CIDs from 3 through
-4294967294.
+`AF_VSOCK`. Odorobo doesn't ship a guest agent. Cloud Hypervisor proxies vsock
+connections through a host-side Unix socket that Odorobo places in the VM's
+runtime directory, at `/run/odorobo/vms/<vmid>/vsock.sock`. The path isn't
+configurable. `GetVMInfo` reports it in `observed.vsock_socket`. A host
+integration connects to it and speaks whatever protocol the guest service
+expects. The socket goes away with the rest of the runtime directory when the
+VM stops, and a stale one left behind by a crash is removed before the next
+start. The host is CID 2, guest CIDs 0–2 and `u32::MAX` are reserved, and
+Odorobo assigns guest CIDs from 3 through 4294967294.
 
 If `guest_cid` is omitted, the agent picks the lowest free CID and records it
 in a locked, atomically updated registry at `/var/lib/odorobo/vsock-cids.json`
@@ -44,9 +47,23 @@ that's already taken fails VM creation instead of falling back to another one.
 Each reservation gets its own lease token. Startup rollback, exit recording,
 and delete retries all go through that token, so an old run can't release a
 newer run's lease. A lease stays active, even for the same VM ID, until the
-agent confirms the VMM exited, and failed startups only roll back after that
-confirmation. After an unclean agent or host crash, stale active leases need
-manual recovery.
+VMM is known to have exited, and failed startups only roll back after that.
+
+Each lease also records the host boot ID and, once Cloud Hypervisor is
+spawned, its pid and process start time. A lease counts as exited when the
+agent confirms the exit, when it comes from an earlier boot, or when its
+recorded pid is gone or now belongs to a process with a different start time.
+So after a host reboot or an agent crash, deleting or recreating the VM works
+without manual recovery. The one exception is an agent crash in the short
+window between reserving a CID and spawning Cloud Hypervisor: with no pid to
+check, that lease stays active until the host reboots. Registries written by
+older builds (version 1) never recorded any of this, so their leases are
+treated as coming from an unknown earlier boot.
+
+Before starting a VM, the agent checks its `ch.sock`. If a Cloud Hypervisor
+left over from a crashed agent still answers there, the start is refused and
+the orphan's storage and runtime directory are left alone. Stop or kill the
+orphan first.
 
 The scheduler tracks which node owns a VM's cleanup by libp2p peer ID, so each
 node keeps a persistent identity key at `/var/lib/odorobo/peer-key`

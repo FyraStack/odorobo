@@ -1,12 +1,16 @@
-use crate::ch_driver::transform::ConfigTransform;
+use crate::ch_driver::{VMInstance, transform::ConfigTransform};
 use async_trait::async_trait;
 use cloud_hypervisor_client::models::VmConfig;
 use futures_util::FutureExt;
-use stable_eyre::{Report, Result, eyre::eyre};
+use lease_file::PersistedLease;
+use stable_eyre::{
+    Report, Result,
+    eyre::{WrapErr, eyre},
+};
 use std::{
     collections::HashMap,
     panic::AssertUnwindSafe,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, OnceLock},
     time::Duration,
 };
@@ -16,6 +20,7 @@ use url::Url;
 
 mod file;
 mod iscsi;
+mod lease_file;
 mod rbd;
 
 enum StorageOwnership {
@@ -193,9 +198,55 @@ struct StorageRegistry {
     leases: HashMap<String, Vec<String>>,
     resolving: HashMap<String, Vec<Arc<Operation<PathBuf>>>>,
     cleaning: HashMap<String, Arc<Operation<()>>>,
+    restored_from_disk: bool,
 }
 
 impl StorageRegistry {
+    fn owned_leases(&self, vmid: &str) -> Vec<PersistedLease> {
+        self.leases
+            .get(vmid)
+            .into_iter()
+            .flatten()
+            .filter_map(|key| {
+                let resource = self.resources.get(key)?;
+                matches!(resource.ownership, StorageOwnership::Owned).then(|| PersistedLease {
+                    key: key.clone(),
+                    uri: resource.uri.clone(),
+                })
+            })
+            .collect()
+    }
+
+    fn restore_owned_lease(
+        &mut self,
+        vmid: &str,
+        lease: PersistedLease,
+        backend: Arc<dyn StorageDriver>,
+    ) -> Result<()> {
+        if let Some(resource) = self.resources.get_mut(&lease.key) {
+            resource.references = resource
+                .references
+                .checked_add(1)
+                .ok_or_else(|| eyre!("Too many storage references for {}", lease.key))?;
+        } else {
+            self.resources.insert(
+                lease.key.clone(),
+                Resource {
+                    uri: lease.uri,
+                    references: 1,
+                    ownership: StorageOwnership::Owned,
+                    backend,
+                    state: ResourceState::Ready,
+                },
+            );
+        }
+        self.leases
+            .entry(vmid.to_owned())
+            .or_default()
+            .push(lease.key);
+        Ok(())
+    }
+
     fn remove_lease(&mut self, vmid: &str, key: &str) {
         if let Some(leases) = self.leases.get_mut(vmid) {
             if let Some(index) = leases.iter().rposition(|lease| lease == key) {
@@ -213,9 +264,22 @@ fn process_wide_registry() -> Arc<Mutex<StorageRegistry>> {
     Arc::clone(REGISTRY.get_or_init(Arc::default))
 }
 
+fn persist_owned_leases(
+    lease_root: Option<&Path>,
+    registry: &StorageRegistry,
+    vmid: &str,
+) -> Result<()> {
+    let Some(root) = lease_root else {
+        return Ok(());
+    };
+    lease_file::save(root, vmid, registry.owned_leases(vmid))
+        .wrap_err_with(|| format!("Failed to persist storage leases for VM {vmid}"))
+}
+
 pub struct StorageDriverTransformer {
     backends: Vec<Arc<dyn StorageDriver>>,
     registry: Arc<Mutex<StorageRegistry>>,
+    lease_root: Option<PathBuf>,
     caller_wait_limit: Duration,
 }
 
@@ -224,6 +288,7 @@ impl StorageDriverTransformer {
         Self {
             backends: vec![],
             registry: process_wide_registry(),
+            lease_root: Some(VMInstance::runtime_root()),
             caller_wait_limit: CALLER_WAIT_LIMIT,
         }
     }
@@ -237,6 +302,41 @@ impl StorageDriverTransformer {
         self.backends.iter().find(|b| b.scheme() == uri.scheme())
     }
 
+    /* leases only live in memory while the agent runs, so after a restart we rebuild them
+     * from every VM's lease file before touching the registry
+     *
+     * doing all VMs at once matters bc a resource shared by several VMs has to keep their
+     * combined refcount, or tearing down one of them would log out the others' disk
+     */
+    fn restore_persisted_leases(&self, registry: &mut StorageRegistry) -> Result<()> {
+        let Some(root) = &self.lease_root else {
+            return Ok(());
+        };
+        if registry.restored_from_disk {
+            return Ok(());
+        }
+        let persisted = lease_file::load_all(root)
+            .wrap_err_with(|| format!("Failed to load storage leases from {}", root.display()))?;
+        for (vmid, leases) in persisted {
+            if registry.leases.contains_key(&vmid) {
+                continue;
+            }
+            for lease in leases {
+                let Some(backend) = self.find_backend(&lease.uri) else {
+                    warn!(
+                        vmid,
+                        uri = lease.uri.as_str(),
+                        "No storage backend for persisted lease, leaving it unmanaged"
+                    );
+                    continue;
+                };
+                registry.restore_owned_lease(&vmid, lease, Arc::clone(backend))?;
+            }
+        }
+        registry.restored_from_disk = true;
+        Ok(())
+    }
+
     async fn resolve_disk(
         &self,
         vmid: &str,
@@ -245,6 +345,7 @@ impl StorageDriverTransformer {
     ) -> Result<PathBuf> {
         let operation = Operation::new();
         let mut registry = self.registry.lock().await;
+        self.restore_persisted_leases(&mut registry)?;
         if registry.cleaning.contains_key(vmid) || registry.resolving.contains_key(vmid) {
             return Err(eyre!(
                 "Storage operation is in flight for VM {vmid}; reuse is blocked"
@@ -256,6 +357,7 @@ impl StorageDriverTransformer {
             .or_default()
             .push(Arc::clone(&operation));
         let registry_owner = Arc::clone(&self.registry);
+        let lease_root = self.lease_root.clone();
         let vmid = vmid.to_owned();
         let uri = uri.clone();
         let backend = Arc::clone(backend);
@@ -263,6 +365,7 @@ impl StorageDriverTransformer {
         tokio::spawn(async move {
             let result = AssertUnwindSafe(Self::resolve_owned(
                 Arc::clone(&registry_owner),
+                lease_root.as_deref(),
                 &vmid,
                 &uri,
                 backend,
@@ -286,22 +389,37 @@ impl StorageDriverTransformer {
 
     async fn resolve_owned(
         registry: Arc<Mutex<StorageRegistry>>,
+        lease_root: Option<&Path>,
         vmid: &str,
         uri: &Url,
         backend: Arc<dyn StorageDriver>,
     ) -> Result<PathBuf> {
         let uri = backend.canonical_uri(uri).await?;
         let key = backend.resource_key(&uri)?;
+        let leased = Self::lease_resource(Arc::clone(&registry), vmid, &key, &uri, &backend).await;
+        let persisted = persist_owned_leases(lease_root, &*registry.lock().await, vmid);
+        leased?;
+        persisted?;
+        backend.resolve(&uri).await
+    }
+
+    async fn lease_resource(
+        registry: Arc<Mutex<StorageRegistry>>,
+        vmid: &str,
+        key: &str,
+        uri: &Url,
+        backend: &Arc<dyn StorageDriver>,
+    ) -> Result<()> {
         loop {
             let mut ledger = registry.lock().await;
-            if let Some(resource) = ledger.resources.get_mut(&key) {
+            if let Some(resource) = ledger.resources.get_mut(key) {
                 if let ResourceState::Acquiring(operation) = &resource.state {
                     let operation = Arc::clone(operation);
                     drop(ledger);
                     operation.wait().await?;
                     continue;
                 }
-                if let Some(error) = resource.ownership.uncertainty_error(&key) {
+                if let Some(error) = resource.ownership.uncertainty_error(key) {
                     return Err(error);
                 }
                 match &resource.state {
@@ -327,17 +445,17 @@ impl StorageDriverTransformer {
                     .leases
                     .entry(vmid.to_owned())
                     .or_default()
-                    .push(key.clone());
-                break;
+                    .push(key.to_owned());
+                return Ok(());
             }
             let operation = Operation::new();
             ledger.resources.insert(
-                key.clone(),
+                key.to_owned(),
                 Resource {
                     uri: uri.clone(),
                     references: 1,
                     ownership: StorageOwnership::Uncertain("acquisition is in flight".to_owned()),
-                    backend: Arc::clone(&backend),
+                    backend: Arc::clone(backend),
                     state: ResourceState::Acquiring(Arc::clone(&operation)),
                 },
             );
@@ -345,20 +463,18 @@ impl StorageDriverTransformer {
                 .leases
                 .entry(vmid.to_owned())
                 .or_default()
-                .push(key.clone());
+                .push(key.to_owned());
             Self::spawn_acquisition(
                 Arc::clone(&registry),
                 vmid.to_owned(),
-                key.clone(),
+                key.to_owned(),
                 uri.clone(),
-                Arc::clone(&backend),
+                Arc::clone(backend),
                 Arc::clone(&operation),
             );
             drop(ledger);
-            operation.wait().await?;
-            break;
+            return operation.wait().await;
         }
-        backend.resolve(&uri).await
     }
 
     fn spawn_acquisition(
@@ -407,6 +523,7 @@ impl StorageDriverTransformer {
 
     pub async fn release_vm(&self, vmid: &str) -> Result<()> {
         let mut registry = self.registry.lock().await;
+        self.restore_persisted_leases(&mut registry)?;
         let operation = if let Some(operation) = registry.cleaning.get(vmid) {
             Arc::clone(operation)
         } else {
@@ -419,6 +536,7 @@ impl StorageDriverTransformer {
                 .insert(vmid.to_owned(), Arc::clone(&operation));
             let pending = registry.resolving.get(vmid).cloned().unwrap_or_default();
             let registry_owner = Arc::clone(&self.registry);
+            let lease_root = self.lease_root.clone();
             let vmid = vmid.to_owned();
             let owned_operation = Arc::clone(&operation);
             tokio::spawn(async move {
@@ -426,7 +544,8 @@ impl StorageDriverTransformer {
                     for operation in pending {
                         drop(operation.wait().await);
                     }
-                    Self::release_owned(Arc::clone(&registry_owner), &vmid).await
+                    Self::release_owned(Arc::clone(&registry_owner), lease_root.as_deref(), &vmid)
+                        .await
                 })
                 .catch_unwind()
                 .await
@@ -442,7 +561,11 @@ impl StorageDriverTransformer {
         operation.wait_bounded(self.caller_wait_limit).await
     }
 
-    async fn release_owned(registry: Arc<Mutex<StorageRegistry>>, vmid: &str) -> Result<()> {
+    async fn release_owned(
+        registry: Arc<Mutex<StorageRegistry>>,
+        lease_root: Option<&Path>,
+        vmid: &str,
+    ) -> Result<()> {
         let keys = registry
             .lock()
             .await
@@ -455,6 +578,10 @@ impl StorageDriverTransformer {
             if let Err(error) = Self::release_lease(Arc::clone(&registry), vmid, &key).await {
                 errors.push(format!("{key}: {error:#}"));
             }
+        }
+        let persisted = persist_owned_leases(lease_root, &*registry.lock().await, vmid);
+        if let Err(error) = persisted {
+            errors.push(format!("{error:#}"));
         }
         if errors.is_empty() {
             Ok(())
@@ -650,7 +777,24 @@ mod tests {
             .with_backend(file::FileStorage)
             .with_backend(MockStorage(Arc::clone(state)));
         transformer.registry = Arc::clone(&state.lock().unwrap().registry);
+        transformer.lease_root = None;
         transformer
+    }
+
+    fn persistent_transformer(
+        state: &Arc<StdMutex<MockState>>,
+        registry: &Arc<Mutex<StorageRegistry>>,
+        lease_root: &Path,
+    ) -> StorageDriverTransformer {
+        StorageDriverTransformer {
+            registry: Arc::clone(registry),
+            lease_root: Some(lease_root.to_owned()),
+            ..StorageDriverTransformer::new().with_backend(MockStorage(Arc::clone(state)))
+        }
+    }
+
+    fn lease_root() -> PathBuf {
+        std::env::temp_dir().join(format!("odorobo-storage-leases-{}", ulid::Ulid::generate()))
     }
 
     struct Gate {
@@ -765,6 +909,7 @@ mod tests {
     fn controlled(state: Arc<ControlledState>, wait: Duration) -> Arc<StorageDriverTransformer> {
         let mut transform = StorageDriverTransformer::new().with_backend(ControlledStorage(state));
         transform.registry = Arc::default();
+        transform.lease_root = None;
         transform.caller_wait_limit = wait;
         Arc::new(transform)
     }
@@ -778,6 +923,13 @@ mod tests {
         transform
             .resolve_disk(vmid, &uri, transform.find_backend(&uri).unwrap())
             .await
+    }
+
+    fn ephemeral_default() -> StorageDriverTransformer {
+        StorageDriverTransformer {
+            lease_root: None,
+            ..StorageDriverTransformer::default()
+        }
     }
 
     fn config(paths: &[&str]) -> VmConfig {
@@ -1036,6 +1188,7 @@ mod tests {
         assert!(error.to_string().contains("late unmap outcome unknown"));
         let retry = StorageDriverTransformer {
             registry,
+            lease_root: None,
             caller_wait_limit: Duration::from_secs(1),
             ..StorageDriverTransformer::default()
         };
@@ -1046,6 +1199,7 @@ mod tests {
         assert_eq!(state.releases.lock().unwrap().len(), 1);
         let replacement = StorageDriverTransformer {
             registry: Arc::clone(&retry.registry),
+            lease_root: None,
             ..StorageDriverTransformer::new().with_backend(ControlledStorage(Arc::clone(&state)))
         };
         let error = controlled_resolve(&replacement, "new-vm", "a")
@@ -1337,8 +1491,10 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn default_transformer_retains_global_uncertainty_after_original_drop() {
         let state = Arc::new(StdMutex::new(MockState::default()));
-        let transform =
-            StorageDriverTransformer::new().with_backend(MockStorage(Arc::clone(&state)));
+        let transform = StorageDriverTransformer {
+            lease_root: None,
+            ..StorageDriverTransformer::new().with_backend(MockStorage(Arc::clone(&state)))
+        };
         let vmid = ulid::Ulid::generate().to_string();
         let uri = format!("mock://{vmid}/uncertain-check");
         let mut config = config(&[&uri]);
@@ -1346,13 +1502,16 @@ mod tests {
         assert!(error.to_string().contains("follow-up discovery failed"));
         drop(transform);
         for _ in 0..2 {
-            let error = StorageDriverTransformer::default()
+            let error = ephemeral_default()
                 .teardown(&vmid, &mut VmConfig::default())
                 .unwrap_err();
             assert!(error.to_string().contains("follow-up discovery failed"));
             assert!(error.to_string().contains("Manual recovery required"));
         }
-        let next = StorageDriverTransformer::new().with_backend(MockStorage(Arc::clone(&state)));
+        let next = StorageDriverTransformer {
+            lease_root: None,
+            ..StorageDriverTransformer::new().with_backend(MockStorage(Arc::clone(&state)))
+        };
         let error = next.transform("other-vm", &mut config).unwrap_err();
         assert!(error.to_string().contains("follow-up discovery failed"));
         assert_eq!(state.lock().unwrap().acquisitions.len(), 1);
@@ -1370,8 +1529,10 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn default_transformer_retries_global_failed_release_after_original_drop() {
         let state = Arc::new(StdMutex::new(MockState::default()));
-        let transform =
-            StorageDriverTransformer::new().with_backend(MockStorage(Arc::clone(&state)));
+        let transform = StorageDriverTransformer {
+            lease_root: None,
+            ..StorageDriverTransformer::new().with_backend(MockStorage(Arc::clone(&state)))
+        };
         let vmid = ulid::Ulid::generate().to_string();
         let uri = format!("mock://global-retry/{vmid}");
         let mut config = config(&[&uri]);
@@ -1380,10 +1541,10 @@ mod tests {
         let error = transform.teardown(&vmid, &mut config).unwrap_err();
         assert!(error.to_string().contains("release failed"));
         drop(transform);
-        StorageDriverTransformer::default()
+        ephemeral_default()
             .teardown(&vmid, &mut VmConfig::default())
             .unwrap();
-        StorageDriverTransformer::default()
+        ephemeral_default()
             .teardown(&vmid, &mut VmConfig::default())
             .unwrap();
         assert_eq!(state.lock().unwrap().releases, [uri.clone(), uri]);
@@ -1405,6 +1566,7 @@ mod tests {
         drop(transform);
         let retry = StorageDriverTransformer {
             registry: Arc::clone(&state.lock().unwrap().registry),
+            lease_root: None,
             ..StorageDriverTransformer::default()
         };
         retry.teardown("vm", &mut VmConfig::default()).unwrap();
@@ -1418,5 +1580,77 @@ mod tests {
         );
         retry.teardown("vm", &mut config).unwrap();
         assert_eq!(state.lock().unwrap().releases.len(), 3);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn restarted_agent_releases_persisted_owned_leases_on_teardown() {
+        let state = Arc::new(StdMutex::new(MockState::default()));
+        let root = lease_root();
+        let before_restart = persistent_transformer(&state, &Arc::default(), &root);
+        before_restart
+            .transform(
+                "stopping",
+                &mut config(&[
+                    "mock://restart/owned",
+                    "mock://restart/borrowed",
+                    "mock://restart/shared",
+                ]),
+            )
+            .unwrap();
+        before_restart
+            .transform("running", &mut config(&["mock://restart/shared"]))
+            .unwrap();
+        let persisted: Vec<_> = lease_file::load(&root, "stopping")
+            .unwrap()
+            .into_iter()
+            .map(|lease| lease.key)
+            .collect();
+        assert_eq!(persisted, ["mock://restart/owned", "mock://restart/shared"]);
+        drop(before_restart);
+
+        let after_restart = persistent_transformer(&state, &Arc::default(), &root);
+        after_restart
+            .teardown("stopping", &mut VmConfig::default())
+            .unwrap();
+        assert_eq!(state.lock().unwrap().releases, ["mock://restart/owned"]);
+        assert!(!lease_file::lease_path(&root, "stopping").exists());
+        after_restart
+            .teardown("running", &mut VmConfig::default())
+            .unwrap();
+        assert_eq!(
+            state.lock().unwrap().releases,
+            ["mock://restart/owned", "mock://restart/shared"]
+        );
+        assert!(!lease_file::lease_path(&root, "running").exists());
+        assert!(after_restart.registry.lock().await.resources.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn restarted_agent_reacquire_keeps_persisted_ownership() {
+        let state = Arc::new(StdMutex::new(MockState::default()));
+        let root = lease_root();
+        persistent_transformer(&state, &Arc::default(), &root)
+            .transform("vm", &mut config(&["mock://reacquire/disk"]))
+            .unwrap();
+
+        let after_restart = persistent_transformer(&state, &Arc::default(), &root);
+        after_restart
+            .transform("vm", &mut config(&["mock://reacquire/disk"]))
+            .unwrap();
+        assert_eq!(state.lock().unwrap().acquisitions.len(), 1);
+        let ledger = after_restart.registry.lock().await;
+        let resource = &ledger.resources["mock://reacquire/disk"];
+        assert!(matches!(resource.ownership, StorageOwnership::Owned));
+        assert_eq!(resource.references, 2);
+        drop(ledger);
+        assert_eq!(lease_file::load(&root, "vm").unwrap().len(), 2);
+
+        after_restart
+            .teardown("vm", &mut VmConfig::default())
+            .unwrap();
+        assert_eq!(state.lock().unwrap().releases, ["mock://reacquire/disk"]);
+        assert!(!lease_file::lease_path(&root, "vm").exists());
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
