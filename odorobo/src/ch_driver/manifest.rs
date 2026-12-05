@@ -1,9 +1,3 @@
-//! Cloud Hypervisor-specific conversion of the Odorobo VM manifest.
-//!
-//! The manifest is intentionally provider-neutral. This module is the only
-//! place where the Cloud Hypervisor `VmConfig` representation is assembled
-//! from manifest intent.
-
 use cloud_hypervisor_client::models::{
     CpusConfig, DiskConfig, ImageType, MemoryConfig, NetConfig, PayloadConfig, PlatformConfig,
     VmConfig, VsockConfig,
@@ -12,28 +6,21 @@ use stable_eyre::{Result, eyre::eyre};
 
 use crate::manifest::{Storage, VmManifest};
 
-/// Convert a validated Odorobo manifest to a Cloud Hypervisor configuration.
-///
-/// This is the provider boundary: callers provide only Odorobo intent, while
-/// this module chooses Cloud Hypervisor defaults and emits logical storage and
-/// network references for the node-local transform pipeline to resolve.
-/// Fields without a defined Cloud Hypervisor transport are rejected rather than
-/// silently omitted.
+// anything CH can't represent yet errors out instead of getting silently dropped
 pub fn to_vm_config(manifest: &VmManifest) -> Result<VmConfig> {
     manifest.validate()?;
 
     let desired = &manifest.desired;
-    // Keep URI-backed disks logical until StorageDriverTransformer resolves them
-    // to node-local paths. This preserves enough source identity for teardown.
-    // Cloud Hypervisor has no per-disk boot index; it uses the disks array
-    // order when selecting a bootable device. Keep the manifest order intact.
+    // disks stay as URIs here so StorageDriverTransformer can resolve them later
+    // and teardown still knows where they came from.
+    // CH has no per-disk boot index, it just boots off the disks array in order,
+    // so don't reorder these
     let disks = desired
         .storage
         .iter()
         .map(storage_to_disk)
         .collect::<Result<Vec<_>>>()?;
-    // NetworkTransform recognizes these net:// IDs and assigns deterministic TAP
-    // names without making the provider-neutral manifest host-specific.
+    // NetworkTransform picks these net:// ids up later and gives them stable TAP names
     let networks = desired
         .networks
         .iter()
@@ -49,8 +36,6 @@ pub fn to_vm_config(manifest: &VmManifest) -> Result<VmConfig> {
             "Cloud Hypervisor cloud-init conversion is not implemented yet"
         ));
     }
-    // Unlike cloud-init, vsock has a direct Cloud Hypervisor representation, so
-    // the declarative manifest fields can be passed through without a sidecar.
     let vsock = desired.vsock.as_ref().map(|vsock| VsockConfig {
         cid: i64::from(vsock.guest_cid),
         socket: vsock.socket.clone(),
@@ -73,11 +58,9 @@ pub fn to_vm_config(manifest: &VmManifest) -> Result<VmConfig> {
         }),
         payload: PayloadConfig {
             firmware: desired.boot.firmware.clone().or_else(|| {
-                // Only default to the firmware when doing a firmware boot
-                // (no kernel specified). Direct kernel boot must not set a
-                // firmware, or Cloud Hypervisor rejects the config with
-                // "Specifying a kernel is not supported when a firmware is
-                // provided".
+                // only default the firmware when there's no kernel. CH rejects
+                // a config with both ("Specifying a kernel is not supported
+                // when a firmware is provided")
                 if desired.boot.kernel.is_some() {
                     None
                 } else {
@@ -99,9 +82,7 @@ pub fn to_vm_config(manifest: &VmManifest) -> Result<VmConfig> {
     })
 }
 
-/// Build a logical disk config while retaining the source URI for the storage
-/// transform. Volume IDs are rejected until their resolution contract defines
-/// how an agent obtains a device path.
+// volume ids error out for now bc agents have no way to turn one into a device path yet
 fn storage_to_disk(storage: &Storage) -> Result<DiskConfig> {
     let path = match (&storage.uri, storage.volume_id) {
         (Some(uri), None)
@@ -175,21 +156,21 @@ mod tests {
 
     #[test]
     fn firmware_default_only_for_firmware_boot() {
-        // No kernel, no explicit firmware -> defaults to the firmware.
+        // no kernel, no explicit firmware -> default firmware
         let config = to_vm_config(&minimal()).expect("minimal manifest converts");
         assert_eq!(
             config.payload.firmware.as_deref(),
             Some("/var/lib/odorobo/CLOUDHV.fd")
         );
 
-        // Kernel set, no explicit firmware -> no firmware (direct kernel boot).
+        // kernel set, no explicit firmware -> no firmware (direct kernel boot)
         let mut manifest = minimal();
         manifest.desired.boot.kernel = Some("/tmp/vmlinuz".to_owned());
         let config = to_vm_config(&manifest).expect("kernel manifest converts");
         assert_eq!(config.payload.firmware, None);
         assert_eq!(config.payload.kernel.as_deref(), Some("/tmp/vmlinuz"));
 
-        // Explicit firmware wins even when a kernel is also set.
+        // explicit firmware wins even when a kernel is also set
         let mut manifest = minimal();
         manifest.desired.boot.kernel = Some("/tmp/vmlinuz".to_owned());
         manifest.desired.boot.firmware = Some("/custom/fw.fd".to_owned());

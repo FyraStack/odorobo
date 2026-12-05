@@ -68,7 +68,7 @@ impl Default for StorageUri {
 
 #[derive(Serialize, Deserialize, Debug, JsonSchema, OperationIo, Clone)]
 pub struct CreateVMRequest {
-    /// Provider-neutral VM intent to create.
+    /// VM manifest to create
     pub vm: VmManifest,
 }
 
@@ -161,7 +161,7 @@ pub struct VirtualMachine {
 pub struct AffinityRule {
     pub strictness: AffinityStrictness,
     pub affinity_type: AffinityType,
-    /// If true, the outcome of the requirements is inverted.
+    /// Invert the result of the requirements (anti-affinity)
     #[serde(default)]
     pub inverse: bool,
 

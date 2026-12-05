@@ -21,21 +21,16 @@ use tokio::{
 };
 use tracing::{debug, error, info, trace, warn};
 
-/// Cloud Hypervisor-specific state for an in-progress receive migration.
-///
-/// The public migration messages carry `VmManifest`; the translated `VmConfig`
-/// stays private to the CH actor because another backend could use different
-/// migration metadata.
+// the migration messages carry the manifest, the translated VmConfig only
+// lives here bc another backend might need different migration data
 pub struct MigrationState {
     pub listening_address: String,
     pub config: VmConfig,
-    /// The task handle for the migration process.
     pub migration_task: Option<JoinHandle<()>>,
 }
 
 const CONSOLE_SPOOL_SIZE: usize = 1024 * 1024;
 
-/// Bounded serial-console history shared with the task draining the CH socket.
 #[derive(Clone)]
 pub struct Console {
     inner: Arc<Mutex<ConsoleBuffer>>,
@@ -194,20 +189,17 @@ pub struct VMActor {
     pub vm_instance: VMInstance,
     pub migration_state: Option<MigrationState>,
     pub console: Console,
-    /// Desired provider-neutral intent retained for VM info and migration.
-    /// The translated Cloud Hypervisor config lives only in `VMInstance`.
+    // kept around for VM info and migration. the translated CH config lives in VMInstance
     pub manifest: Option<VmManifest>,
 }
 
 impl Actor for VMActor {
-    // The actor accepts intent; CH conversion happens inside on_start.
     type Args = (ulid::Ulid, Option<VmManifest>);
     type Error = Report;
 
     #[tracing::instrument(skip_all)]
     async fn on_start((vmid, vm_config): Self::Args, actor_ref: ActorRef<Self>) -> Result<Self> {
-        // Boot is manifest intent, not a Cloud Hypervisor default. Preserve it
-        // separately because VMInstance also supports create-without-boot paths.
+        // boot gets passed separately bc VMInstance can also create a VM without booting it
         let boot = vm_config
             .as_ref()
             .is_some_and(|manifest| manifest.desired.boot.start);
@@ -216,16 +208,15 @@ impl Actor for VMActor {
             VMInstance::spawn(&vmid.to_string(), vm_config_for_ch, boot, None).await?;
 
         let console = Console::default();
-        // A migration receiver has no config yet; its serial socket is created
-        // only when the migrated VM is restored.
+        // a migration receiver doesn't have a config yet, so its serial socket
+        // only shows up once the migrated VM is restored
         if vm_config.is_some() {
             console
                 .attach_socket(vminstance.console_socket_path())
                 .await?;
         }
 
-        // Take the child process out so we can watch for unexpected death.
-        // destroy() handles a missing child_process gracefully.
+        // take the child out so we can catch it dying. destroy() is fine without it
         if let Some(mut child_process) = vminstance.take_child_process() {
             let actor_ref = actor_ref.clone();
             tokio::spawn(async move {
@@ -383,8 +374,8 @@ impl Message<MigrateVMReceive> for VMActor {
 
         let prep_config = msg.config.clone();
 
-        // Translate before opening a receive socket so invalid intent cannot
-        // leave behind a migration listener that can never complete.
+        // translate first so a bad manifest doesn't leave a migration listener
+        // hanging around forever
         let config = match to_vm_config(&msg.config) {
             Ok(config) => config,
             Err(error) => {
@@ -395,7 +386,6 @@ impl Message<MigrateVMReceive> for VMActor {
             }
         };
 
-        // Start receiving migration on the destination VM (this actor).
         let (listening_address, migration_task) = match self.vm_instance.receive_migration().await {
             Ok(result) => result,
             Err(error) => {
@@ -500,9 +490,8 @@ impl Message<PrepMigration> for VMActor {
         _ctx: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
         info!(vmid = %self.vmid, "PrepMigration handler invoked");
-        // Preparation is best-effort here because the remote receive operation
-        // has no fallible reply channel; report failures and let migration state
-        // cleanup handle the failed attempt.
+        // best-effort bc the remote receive has no way to reply with an error.
+        // we just log it and let migration cleanup deal with it
         let config = match to_vm_config(&msg.config) {
             Ok(config) => config,
             Err(error) => {

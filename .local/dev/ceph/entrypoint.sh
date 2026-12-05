@@ -39,8 +39,8 @@ trap cleanup EXIT INT TERM
 mkdir -p /etc/ceph "$CEPH_DATA_DIR" /var/log/ceph /run/ceph "$OSD_STATE_DIR" /generated
 chown ceph:ceph /run/ceph
 
-# These paths are bind-mounted from the host and may retain ownership from a
-# previous interrupted or root-run initialization.
+# these are bind mounts and can still be owned by root from an earlier or
+# interrupted run
 for directory in \
   "$CEPH_DATA_DIR/mon" \
   "$CEPH_DATA_DIR/bootstrap-osd" \
@@ -59,7 +59,7 @@ fsid = $FSID
 mon initial members = $MON_ID
 mon host = $CEPH_MON_IP
 
-# This development cluster has one host and one OSD only.
+# one host, one OSD
 mon allow pool size one = true
 osd pool default size = 1
 osd pool default min size = 1
@@ -114,9 +114,9 @@ if ! timeout 5 ceph -s; then
 fi
 
 echo "[odorobo-ceph] monitor ready; enabling msgr2"
-# Ceph v20's kernel-RBD client defaults to msgr2 and rejects a monmap that
-# advertises only the legacy v1 endpoint. This also makes the generated minimal
-# client config contain an address usable by `rbd device map`.
+# ceph v20's kernel rbd client defaults to msgr2 and rejects a monmap that
+# only has the v1 endpoint. this also gives the generated client config an
+# address `rbd device map` can use
 ceph mon enable-msgr2
 
 echo "[odorobo-ceph] preparing OSD"
@@ -139,8 +139,7 @@ else
     echo "Unable to attach the OSD image to a loop device." >&2
     exit 1
   }
-  # The host-created loop node is normally root:disk; the OSD daemon drops to
-  # the ceph user and therefore needs direct access to this block device.
+  # the loop device is root:disk but the OSD runs as ceph
   chown ceph:ceph "$LOOP_DEVICE"
   chmod 0660 "$LOOP_DEVICE"
   ln -sfn "$LOOP_DEVICE" "$OSD_DATA_DIR/block"
