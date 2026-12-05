@@ -28,8 +28,8 @@ pub enum OdoroboError {
     Report(#[from] Report),
 }
 
-impl<M> From<kameo::error::SendError<M, Report>> for OdoroboError {
-    fn from(value: kameo::error::SendError<M, Report>) -> Self {
+impl<M> From<SendError<M, Report>> for OdoroboError {
+    fn from(value: SendError<M, Report>) -> Self {
         let kameo_error = value.to_string();
         error!(?value);
         Self::Report(
@@ -43,29 +43,26 @@ impl<M> From<kameo::error::SendError<M, Report>> for OdoroboError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{Router, body::Body, http::Request, http::StatusCode, routing::get};
+    use axum::{
+        Router, body::Body, http::Request, http::StatusCode, response::Response, routing::get,
+    };
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
-    async fn handler() -> Result<(), OdoroboError> {
-        Err(OdoroboError::Report(Report::msg("error!")))
-    }
-
-    async fn not_found_handler() -> Result<(), OdoroboError> {
-        Err(OdoroboError::NotFound("missing".to_owned()))
+    async fn respond_with(make_error: fn() -> OdoroboError) -> Response {
+        Router::new()
+            .route("/", get(move || async move { Err::<(), _>(make_error()) }))
+            .oneshot(Request::get("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap()
     }
 
     #[tokio::test]
     async fn test_error() {
-        let response = Router::new()
-            .route("/", get(handler))
-            .oneshot(Request::get("/").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
+        let response = respond_with(|| OdoroboError::Report(Report::msg("error!"))).await;
 
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        let body = response.into_body();
-        let bytes = body.collect().await.unwrap().to_bytes();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
         let html = String::from_utf8(bytes.to_vec()).unwrap();
 
         assert_eq!(html, "{\"message\":\"error!\"}");
@@ -73,11 +70,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_not_found_error() {
-        let response = Router::new()
-            .route("/", get(not_found_handler))
-            .oneshot(Request::get("/").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
+        let response = respond_with(|| OdoroboError::NotFound("missing".to_owned())).await;
 
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }

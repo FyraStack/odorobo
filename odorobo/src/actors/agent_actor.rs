@@ -64,6 +64,20 @@ impl AgentActor {
         }
     }
 
+    async fn register_vm(&mut self, vmid: Ulid, actor_ref: ActorRef<VMActor>, config: VmManifest) {
+        _ = actor_ref.register(vm_actor_id(vmid)).await;
+        _ = actor_ref.register(VM).await;
+        self.insert_vm(
+            vmid,
+            VMCacheData {
+                vcpus: config.desired.compute.vcpus,
+                memory_bytes: config.desired.compute.memory_bytes,
+                actor_ref,
+                config,
+            },
+        );
+    }
+
     fn insert_vm(&mut self, vmid: Ulid, cache: VMCacheData) {
         let vcpus = cache.vcpus;
         let memory_bytes = cache.memory_bytes;
@@ -179,17 +193,8 @@ impl Message<CreateVM> for AgentActor {
         let actor_ref =
             VMActor::spawn_link(ctx.actor_ref(), (vmid, Some(msg.config.clone()))).await;
 
-        _ = actor_ref.register(vm_actor_id(vmid)).await;
-        _ = actor_ref.register(VM).await;
-        self.insert_vm(
-            vmid,
-            VMCacheData {
-                actor_ref: actor_ref.clone(),
-                config: msg.config.clone(),
-                vcpus: msg.config.desired.compute.vcpus,
-                memory_bytes: msg.config.desired.compute.memory_bytes,
-            },
-        );
+        self.register_vm(vmid, actor_ref.clone(), msg.config.clone())
+            .await;
 
         info!(?vmid, "VM Spawned successfully");
         CreateVMReply {
@@ -211,17 +216,8 @@ impl Message<MigrateVMReceive> for AgentActor {
         let vmid = msg.vmid;
         let actor_ref = VMActor::spawn_link(ctx.actor_ref(), (vmid, None)).await;
 
-        _ = actor_ref.register(vm_actor_id(vmid)).await;
-        _ = actor_ref.register(VM).await;
-        self.insert_vm(
-            vmid,
-            VMCacheData {
-                actor_ref: actor_ref.clone(),
-                config: msg.config.clone(),
-                vcpus: msg.config.desired.compute.vcpus,
-                memory_bytes: msg.config.desired.compute.memory_bytes,
-            },
-        );
+        self.register_vm(vmid, actor_ref.clone(), msg.config.clone())
+            .await;
 
         let reply = match actor_ref.ask(msg).await {
             Ok(reply) => reply,
