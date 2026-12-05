@@ -31,7 +31,8 @@ Odorobo should provision. It contains:
   order: the first attachment is the preferred boot disk, followed by later attachments.
   Cloud Hypervisor has no per-disk boot index, so providers must preserve this order when
   translating the manifest. The control plane owns attachment identity and ordering; the
-  provider driver/storage transform resolves the URI or volume ID to a node-local device path.
+  provider driver/storage transform resolves the URI to a node-local device path. Volume ID
+  resolution isn't defined yet, so the Cloud Hypervisor driver rejects `volume_id`.
   Supported URIs and the attachment lifecycle are in [the storage contract](storage.md).
 - `networks`: stable network IDs and optional guest MAC addresses. The control plane owns
   the attachment identity and requested MAC; the provider networking transform resolves
@@ -85,8 +86,7 @@ non-zero vCPUs and memory, and satisfy these relationships:
 Invalid field combinations are rejected during deserialization, as are unknown
 fields, rather than silently interpreted. New fields should be added in a future manifest version when they
 change semantics; unreleased formats do not require Proxmox compatibility
-layers. Providers may reject a valid manifest field they cannot implement, with
-a clear unsupported-field error, rather than dropping it. This contract is
+layers. This contract is
 therefore intentionally forward-evolving, not a compatibility layer for
 Proxmox or unreleased Odorobo formats.
 
@@ -100,8 +100,10 @@ Representative JSON fixtures are in [`fixtures/manifest`](fixtures/manifest):
 - [`cloud-init.json`](fixtures/manifest/cloud-init.json)
 - [`vsock.json`](fixtures/manifest/vsock.json)
 
-For example, storage attachments are listed in preferred disk boot order. Here `root` is
-presented before `data`:
+Storage attachments are listed in preferred disk boot order. Here `root` is
+presented before `data`. The `volume_id` source passes validation, but the Cloud
+Hypervisor driver rejects it until volume resolution exists, so this and
+`storage-backed.json` only show the schema:
 
 ```json
 "storage": [

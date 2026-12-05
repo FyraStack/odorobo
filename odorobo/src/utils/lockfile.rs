@@ -1,5 +1,6 @@
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 const LOCKFILE: &str = "/var/lock/odorobo.lock";
@@ -42,8 +43,18 @@ fn acquire(path: &Path) -> Result<Lockfile, String> {
         .write(true)
         .create(true)
         .truncate(false)
+        // we truncate and write once we hold the lock, so don't let a planted
+        // symlink point that at some other file
+        .custom_flags(libc::O_NOFOLLOW)
         .open(path)
         .map_err(|e| format!("Cannot open lockfile at {}: {e:?}", path.display()))?;
+    let is_file = f
+        .metadata()
+        .map_err(|e| format!("Cannot stat lockfile at {}: {e:?}", path.display()))?
+        .is_file();
+    if !is_file {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
     if let Err(e) = f.try_lock() {
         let holder = std::fs::read_to_string(path).unwrap_or_default();
         let holder = holder.trim();

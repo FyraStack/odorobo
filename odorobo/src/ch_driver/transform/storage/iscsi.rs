@@ -382,6 +382,26 @@ impl TryFrom<&Url> for ISCSITarget {
     // a bad LUN is an error instead of LUN 0, since guessing boots the VM off
     // the wrong disk
     fn try_from(uri: &Url) -> Result<Self, Self::Error> {
+        Self::from_url(uri, LunPolicy::Required)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LunPolicy {
+    Required,
+    // older agents treated a missing LUN as 0, so their leases can still hold
+    // `iscsi://<portal>/<iqn>` and teardown has to be able to read them back
+    DefaultsToZero,
+}
+
+impl ISCSITarget {
+    // only for releasing and probing what a lease recorded. the session is
+    // what gets logged out, so the LUN doesn't matter there
+    fn from_lease(uri: &Url) -> Result<Self> {
+        Self::from_url(uri, LunPolicy::DefaultsToZero)
+    }
+
+    fn from_url(uri: &Url, lun_policy: LunPolicy) -> Result<Self> {
         ensure!(
             uri.scheme() == "iscsi",
             "iSCSI storage URI must use the iscsi:// scheme"
@@ -400,19 +420,22 @@ impl TryFrom<&Url> for ISCSITarget {
             .host_str()
             .filter(|host| !host.is_empty())
             .ok_or_else(|| eyre!("iSCSI URI must have a portal host"))?;
-        // non-special URL hosts stay percent-encoded, and iscsiadm would get
-        // the encoded name as-is
-        ensure!(
-            !host_ip.contains('%'),
-            "iSCSI portal host must not be percent-encoded"
-        );
-        let host = format_portal(host_ip, uri.port().unwrap_or(3260));
+        validate_portal_host(host_ip)?;
+        let port = uri.port().unwrap_or(3260);
+        ensure!(port != 0, "iSCSI portal port must not be 0");
+        let host = format_portal(host_ip, port);
         let segments: Vec<_> = uri.path_segments().into_iter().flatten().collect();
-        let [iqn, lun] = segments.as_slice() else {
-            return Err(eyre!(
-                "iSCSI URI must be iscsi://<portal>/<iqn>/<lun>, got {} path segment(s)",
-                segments.len()
-            ));
+        let (iqn, lun) = match (segments.as_slice(), lun_policy) {
+            ([iqn, lun], _) if lun_policy == LunPolicy::Required || !lun.is_empty() => {
+                (*iqn, parse_lun(lun)?)
+            }
+            ([iqn] | [iqn, ""], LunPolicy::DefaultsToZero) => (*iqn, 0),
+            _ => {
+                return Err(eyre!(
+                    "iSCSI URI must be iscsi://<portal>/<iqn>/<lun>, got {} path segment(s)",
+                    segments.len()
+                ));
+            }
         };
         ensure!(!iqn.is_empty(), "iSCSI URI must have a target IQN");
         // path segments aren't decoded, so an encoded IQN would log into the
@@ -423,10 +446,34 @@ impl TryFrom<&Url> for ISCSITarget {
         );
         Ok(Self {
             host,
-            iqn: (*iqn).to_owned(),
-            lun: parse_lun(lun)?,
+            iqn: iqn.to_owned(),
+            lun,
         })
     }
+}
+
+/* the url crate lets `,` `;` `=` and friends through in non-special hosts.
+ * iscsiadm reads `san,1` as portal `san` with TPGT 1 while the sysfs lookup
+ * searches for `san,1`, so release and probe would miss the session and leak
+ * it. only an IP or an RFC 1123 hostname gets through
+ */
+fn validate_portal_host(host: &str) -> Result<()> {
+    if host.trim_matches(['[', ']']).parse::<IpAddr>().is_ok() {
+        return Ok(());
+    }
+    let valid_label = |label: &str| {
+        (1..=63).contains(&label.len())
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    };
+    ensure!(
+        host.len() <= 253 && host.split('.').all(valid_label),
+        "iSCSI portal host must be an IP address or a hostname, got {host:?}"
+    );
+    Ok(())
 }
 
 // `lun<n>` is still accepted so existing manifests keep working
@@ -483,7 +530,7 @@ impl StorageDriver for ISCSIStorage {
     }
 
     async fn is_attached(&self, uri: &Url) -> Result<bool> {
-        ISCSITarget::try_from(uri)?.session_exists().await
+        ISCSITarget::from_lease(uri)?.session_exists().await
     }
 
     async fn resolve(&self, uri: &Url, _handle: Option<&Path>) -> Result<PathBuf> {
@@ -511,7 +558,7 @@ impl StorageDriver for ISCSIStorage {
     }
 
     async fn release(&self, uri: &Url, _handle: Option<&Path>) -> Result<()> {
-        ISCSITarget::try_from(uri)?.detach().await
+        ISCSITarget::from_lease(uri)?.detach().await
     }
 }
 
@@ -1254,6 +1301,40 @@ mod tests {
         ] {
             assert!(ISCSITarget::parse_uri(input).is_err(), "accepted {input:?}");
         }
+    }
+
+    #[test]
+    fn portal_host_must_be_an_ip_or_a_plain_hostname() {
+        for input in [
+            "iscsi://san,1:3261/iqn.x:tgt/0",
+            "iscsi://san;x/iqn.x:tgt/0",
+            "iscsi://san=x/iqn.x:tgt/0",
+            "iscsi://-san/iqn.x:tgt/0",
+            "iscsi://san..example/iqn.x:tgt/0",
+            "iscsi://san:0/iqn.x:tgt/0",
+        ] {
+            assert!(ISCSITarget::parse_uri(input).is_err(), "accepted {input}");
+        }
+        for input in [
+            "iscsi://san-01.example.com:3261/iqn.x:tgt/0",
+            "iscsi://192.0.2.17/iqn.x:tgt/0",
+            "iscsi://[fd00::17]/iqn.x:tgt/0",
+        ] {
+            ISCSITarget::parse_uri(input).unwrap();
+        }
+    }
+
+    #[test]
+    fn leases_from_older_agents_without_a_lun_still_release() {
+        for input in ["iscsi://san:3260/iqn.x:tgt", "iscsi://san:3260/iqn.x:tgt/"] {
+            let uri = Url::parse(input).unwrap();
+            drop(ISCSITarget::try_from(&uri).unwrap_err());
+            let target = ISCSITarget::from_lease(&uri).unwrap();
+            assert_eq!(target.iqn, "iqn.x:tgt");
+            assert_eq!(target.lun, 0);
+        }
+        let uri = Url::parse("iscsi://san:3260/iqn.x:tgt/1a").unwrap();
+        drop(ISCSITarget::from_lease(&uri).unwrap_err());
     }
 
     #[tokio::test]

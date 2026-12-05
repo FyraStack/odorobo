@@ -85,6 +85,21 @@ pub trait StorageDriver: Send + Sync {
     async fn resolve(&self, uri: &Url, handle: Option<&Path>) -> Result<PathBuf>;
 
     async fn release(&self, uri: &Url, handle: Option<&Path>) -> Result<()>;
+
+    // backends that can only release by the exact handle they recorded. an
+    // attached resource without one has to be borrowed, or teardown wedges
+    fn release_needs_handle(&self) -> bool {
+        false
+    }
+
+    // claims a resource whose lease was written right before acquire and never
+    // confirmed bc the agent died in between. `None` means nothing to claim
+    async fn adopt(&self, uri: &Url) -> Result<Option<Acquisition>> {
+        Ok(self
+            .is_attached(uri)
+            .await?
+            .then(|| Ownership::Owned.into()))
+    }
 }
 
 const UDEV_POLL: Duration = Duration::from_millis(100);
@@ -122,9 +137,60 @@ struct KeyState {
     handle: Option<PathBuf>,
     vmids: HashSet<String>,
     failed_release: Option<String>,
+    pending: bool,
+}
+
+impl KeyState {
+    fn persisted(&self, key: String) -> PersistedLease {
+        PersistedLease {
+            key,
+            uri: self.uri.clone(),
+            handle: self.handle.clone(),
+            failed_release: self.failed_release.clone(),
+            pending: self.pending,
+        }
+    }
 }
 
 type Slot = Arc<tokio::sync::Mutex<Option<KeyState>>>;
+
+async fn settle_pending(key: &str, slot: &mut Option<KeyState>) -> Result<()> {
+    let Some(state) = slot.as_mut().filter(|state| state.pending) else {
+        return Ok(());
+    };
+    let adopted = state
+        .backend
+        .adopt(&state.uri)
+        .await
+        .wrap_err_with(|| format!("Failed to reconcile pending storage lease {key}"))?;
+    match adopted {
+        Some(Acquisition { ownership, handle }) => {
+            warn!(
+                key,
+                ?ownership,
+                ?handle,
+                "Adopted storage from a pending lease"
+            );
+            state.ownership = ownership;
+            state.handle = handle;
+            state.pending = false;
+        }
+        None => *slot = None,
+    }
+    Ok(())
+}
+
+fn attached_after_failed_acquire(key: &str, backend: &dyn StorageDriver) -> Acquisition {
+    if backend.release_needs_handle() {
+        warn!(
+            key,
+            "Storage is attached after a failed acquire with no handle to release it by, leaving it attached"
+        );
+        Acquisition::borrowed()
+    } else {
+        Ownership::Owned.into()
+    }
+}
 
 #[derive(Default)]
 struct Registry {
@@ -209,21 +275,31 @@ impl StorageDriverTransformer {
                     continue;
                 };
                 registry.remember(&vmid, &lease.key);
-                states
-                    .entry(lease.key)
-                    .or_insert_with(|| KeyState {
-                        uri: lease.uri,
-                        backend: Arc::clone(backend),
-                        ownership: Ownership::Owned,
-                        handle: lease.handle,
-                        vmids: HashSet::new(),
-                        failed_release: None,
-                    })
-                    .vmids
-                    .insert(vmid.clone());
+                let state = states.entry(lease.key).or_insert_with(|| KeyState {
+                    uri: lease.uri,
+                    backend: Arc::clone(backend),
+                    ownership: Ownership::Owned,
+                    handle: None,
+                    vmids: HashSet::new(),
+                    failed_release: None,
+                    pending: true,
+                });
+                // any confirmed lease proves the acquisition finished, even if
+                // another VM's pending marker for the same key got there first
+                state.pending &= lease.pending;
+                state.handle = state.handle.take().or(lease.handle);
+                state.failed_release = state.failed_release.take().or(lease.failed_release);
+                state.vmids.insert(vmid.clone());
             }
         }
-        for (key, state) in states {
+        for (key, mut state) in states {
+            if !state.pending && state.handle.is_none() && state.backend.release_needs_handle() {
+                warn!(
+                    key,
+                    "Persisted lease has no recorded handle, leaving the resource mapped"
+                );
+                state.ownership = Ownership::Borrowed;
+            }
             registry
                 .slots
                 .insert(key, Arc::new(tokio::sync::Mutex::new(Some(state))));
@@ -271,6 +347,10 @@ impl StorageDriverTransformer {
             Arc::clone(registry.slots.entry(key.to_owned()).or_default())
         };
         let mut guard = slot.lock().await;
+        if let Err(error) = settle_pending(key, &mut guard).await {
+            drop(guard);
+            return Err(error);
+        }
         if let Some(state) = guard.as_mut() {
             if let Some(error) = &state.failed_release {
                 return Err(eyre!(
@@ -280,6 +360,11 @@ impl StorageDriverTransformer {
             state.vmids.insert(vmid.to_owned());
             return Ok(state.handle.clone());
         }
+        if let Err(error) = self.mark_pending(vmid, key, uri, backend).await {
+            self.prune(key, &slot);
+            drop(guard);
+            return Err(error);
+        }
         let (acquisition, result) = match backend.acquire(uri).await {
             Ok(acquisition) => {
                 let handle = acquisition.handle.clone();
@@ -287,7 +372,7 @@ impl StorageDriverTransformer {
             }
             Err(error) => match backend.is_attached(uri).await {
                 Ok(attached) => (
-                    attached.then(|| Acquisition::from(Ownership::Owned)),
+                    attached.then(|| attached_after_failed_acquire(key, backend.as_ref())),
                     Err(error),
                 ),
                 Err(probe_error) => (
@@ -306,12 +391,45 @@ impl StorageDriverTransformer {
                 handle,
                 vmids: HashSet::from([vmid.to_owned()]),
                 failed_release: None,
+                pending: false,
             });
         } else {
             self.prune(key, &slot);
         }
         drop(guard);
         result
+    }
+
+    /* written before the backend acquires anything, so a crash between the
+     * acquire and the real lease write still leaves a trace to reconcile on
+     * restart. a resource that's already attached is gonna be borrowed anyway,
+     * and marking it would let a restart adopt someone else's mapping
+     */
+    async fn mark_pending(
+        &self,
+        vmid: &str,
+        key: &str,
+        uri: &Url,
+        backend: &Arc<dyn StorageDriver>,
+    ) -> Result<()> {
+        let Some(root) = &self.lease_root else {
+            return Ok(());
+        };
+        if backend.is_attached(uri).await? {
+            return Ok(());
+        }
+        let mut leases = lease_file::load(root, vmid)
+            .wrap_err_with(|| format!("Failed to load storage leases for VM {vmid}"))?;
+        leases.retain(|lease| lease.key != key);
+        leases.push(PersistedLease {
+            key: key.to_owned(),
+            uri: uri.clone(),
+            handle: None,
+            failed_release: None,
+            pending: true,
+        });
+        lease_file::save(root, vmid, leases)
+            .wrap_err_with(|| format!("Failed to persist pending storage lease for VM {vmid}"))
     }
 
     pub async fn release_vm(&self, vmid: &str) -> Result<()> {
@@ -344,6 +462,13 @@ impl StorageDriverTransformer {
             return Ok(());
         };
         let mut guard = slot.lock().await;
+        if let Err(error) = settle_pending(key, &mut guard).await {
+            drop(guard);
+            return Err(error);
+        }
+        if guard.is_none() {
+            self.prune(key, &slot);
+        }
         let Some(state) = guard.as_mut().filter(|state| state.vmids.contains(vmid)) else {
             self.lock().forget(vmid, key);
             return Ok(());
@@ -404,11 +529,7 @@ impl StorageDriverTransformer {
                 && state.ownership == Ownership::Owned
                 && state.vmids.contains(vmid)
             {
-                leases.push(PersistedLease {
-                    key,
-                    uri: state.uri.clone(),
-                    handle: state.handle.clone(),
-                });
+                leases.push(state.persisted(key));
             }
         }
         lease_file::save(root, vmid, leases)
@@ -556,6 +677,7 @@ mod tests {
         handle: Option<PathBuf>,
         resolved_handles: Vec<Option<PathBuf>>,
         released_handles: Vec<Option<PathBuf>>,
+        release_needs_handle: bool,
     }
 
     struct MockStorage(Arc<Mutex<MockState>>);
@@ -566,7 +688,14 @@ mod tests {
             "mock"
         }
 
+        fn release_needs_handle(&self) -> bool {
+            self.0.lock().unwrap().release_needs_handle
+        }
+
         async fn acquire(&self, uri: &Url) -> Result<Acquisition> {
+            // a real backend awaits a command here, so give other tasks a
+            // chance to race us for the slot
+            tokio::task::yield_now().await;
             let mut state = self.0.lock().unwrap();
             state.acquisitions.push(uri.to_string());
             let result = match uri.path() {
@@ -604,7 +733,11 @@ mod tests {
         }
 
         async fn release(&self, uri: &Url, handle: Option<&Path>) -> Result<()> {
+            tokio::task::yield_now().await;
             let mut state = self.0.lock().unwrap();
+            if state.release_needs_handle && handle.is_none() {
+                return Err(eyre!("no recorded device"));
+            }
             state.releases.push(uri.to_string());
             state.released_handles.push(handle.map(Path::to_owned));
             if std::mem::take(&mut state.fail_release_once) {
@@ -903,26 +1036,205 @@ mod tests {
         assert_eq!(releases(&state), ["mock://duplicate/disk"]);
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_vms_share_one_acquisition_and_release() {
+        for _ in 0..50 {
+            let state = Arc::new(Mutex::new(MockState::default()));
+            let transform = Arc::new(transformer(&state));
+            let uri = Url::parse("mock://concurrent/disk").unwrap();
+            let start = Arc::new(tokio::sync::Barrier::new(2));
+            let spawn_resolve = |vmid: &'static str| {
+                let (transform, uri, start) =
+                    (Arc::clone(&transform), uri.clone(), Arc::clone(&start));
+                tokio::spawn(async move {
+                    let backend = Arc::clone(transform.find_backend(&uri).unwrap());
+                    start.wait().await;
+                    transform.resolve_disk(vmid, &uri, &backend).await
+                })
+            };
+            let (first, second) = (spawn_resolve("first"), spawn_resolve("second"));
+            assert_eq!(first.await.unwrap().unwrap(), PathBuf::from("/dev/mock"));
+            assert_eq!(second.await.unwrap().unwrap(), PathBuf::from("/dev/mock"));
+            assert_eq!(acquisitions(&state), 1);
+
+            let spawn_release = |vmid: &'static str| {
+                let (transform, start) = (Arc::clone(&transform), Arc::clone(&start));
+                tokio::spawn(async move {
+                    start.wait().await;
+                    transform.release_vm(vmid).await
+                })
+            };
+            let (first, second) = (spawn_release("first"), spawn_release("second"));
+            first.await.unwrap().unwrap();
+            second.await.unwrap().unwrap();
+            assert_eq!(releases(&state), ["mock://concurrent/disk"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn attached_after_failed_acquire_without_a_handle_is_left_alone_not_wedged() {
+        let state = Arc::new(Mutex::new(MockState {
+            release_needs_handle: true,
+            ..MockState::default()
+        }));
+        let root = lease_root();
+        let transform = transformer_with(&state, &Arc::default(), Some(&root));
+        let uri = "mock://wedge/fail-but-attached";
+        drop(
+            transform
+                .transform("vm", &mut config(&[uri]))
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(
+            transform.holders(uri).await,
+            Some((Ownership::Borrowed, vec!["vm".to_owned()]))
+        );
+        assert!(!lease_file::lease_path(&root, "vm").exists());
+        transform
+            .teardown("vm", &mut VmConfig::default())
+            .await
+            .unwrap();
+        assert_eq!(releases(&state), Vec::<String>::new());
+        assert_eq!(transform.holders(uri).await, None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_release_still_blocks_new_vms_after_a_restart() {
         let state = Arc::new(Mutex::new(MockState::default()));
-        let transform = transformer(&state);
-        let uri = Url::parse("mock://concurrent/disk").unwrap();
-        let backend = transform.find_backend(&uri).unwrap();
-        let (first, second) = tokio::join!(
-            transform.resolve_disk("first", &uri, backend),
-            transform.resolve_disk("second", &uri, backend),
+        let root = lease_root();
+        let uri = "mock://blocked/disk";
+        let before_restart = transformer_with(&state, &Arc::default(), Some(&root));
+        before_restart
+            .transform("vm", &mut config(&[uri]))
+            .await
+            .unwrap();
+        state.lock().unwrap().fail_release_once = true;
+        drop(
+            before_restart
+                .teardown("vm", &mut VmConfig::default())
+                .await
+                .unwrap_err(),
         );
-        assert_eq!(first.unwrap(), PathBuf::from("/dev/mock"));
-        assert_eq!(second.unwrap(), PathBuf::from("/dev/mock"));
+        assert!(
+            lease_file::load(&root, "vm").unwrap()[0]
+                .failed_release
+                .is_some()
+        );
+        drop(before_restart);
+
+        let after_restart = transformer_with(&state, &Arc::default(), Some(&root));
+        let error = after_restart
+            .transform("new-vm", &mut config(&[uri]))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("retry cleanup before reuse"));
+        after_restart
+            .teardown("vm", &mut VmConfig::default())
+            .await
+            .unwrap();
+        after_restart
+            .transform("new-vm", &mut config(&[uri]))
+            .await
+            .unwrap();
+        assert_eq!(acquisitions(&state), 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn write_pending_lease(root: &Path, vmid: &str, uri: &str) {
+        let uri = Url::parse(uri).unwrap();
+        lease_file::save(
+            root,
+            vmid,
+            vec![PersistedLease {
+                key: uri.to_string(),
+                uri,
+                handle: None,
+                failed_release: None,
+                pending: true,
+            }],
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn pending_lease_is_written_before_the_backend_acquires() {
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let root = lease_root();
+        let transform = transformer_with(&state, &Arc::default(), Some(&root));
+        drop(
+            transform
+                .transform("vm", &mut config(&["mock://pending/fail-acquire"]))
+                .await
+                .unwrap_err(),
+        );
+        // the failed acquire cleaned up its own marker
+        assert!(!lease_file::lease_path(&root, "vm").exists());
+
+        let uri = Url::parse("mock://pending/disk").unwrap();
+        let backend = Arc::clone(transform.find_backend(&uri).unwrap());
+        transform
+            .mark_pending("vm", uri.as_str(), &uri, &backend)
+            .await
+            .unwrap();
+        let lease = &lease_file::load(&root, "vm").unwrap()[0];
+        assert!(lease.pending);
+
+        // already attached means it'll be borrowed, so no marker
+        state
+            .lock()
+            .unwrap()
+            .attached
+            .insert("mock://pending/other".to_owned());
+        let other = Url::parse("mock://pending/other").unwrap();
+        transform
+            .mark_pending("other-vm", other.as_str(), &other, &backend)
+            .await
+            .unwrap();
+        assert!(!lease_file::lease_path(&root, "other-vm").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn restart_adopts_a_pending_lease_that_got_attached() {
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let root = lease_root();
+        let uri = "mock://crash/attached";
+        write_pending_lease(&root, "vm", uri);
+        state.lock().unwrap().attached.insert(uri.to_owned());
+
+        let after_restart = transformer_with(&state, &Arc::default(), Some(&root));
+        after_restart
+            .teardown("vm", &mut VmConfig::default())
+            .await
+            .unwrap();
+        assert_eq!(releases(&state), [uri]);
+        assert!(!lease_file::lease_path(&root, "vm").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn restart_drops_a_pending_lease_that_never_attached() {
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let root = lease_root();
+        let uri = "mock://crash/never";
+        write_pending_lease(&root, "vm", uri);
+
+        let after_restart = transformer_with(&state, &Arc::default(), Some(&root));
+        after_restart
+            .transform("vm", &mut config(&[uri]))
+            .await
+            .unwrap();
         assert_eq!(acquisitions(&state), 1);
-        let (first, second) = tokio::join!(
-            transform.release_vm("first"),
-            transform.release_vm("second")
-        );
-        first.unwrap();
-        second.unwrap();
-        assert_eq!(releases(&state), ["mock://concurrent/disk"]);
+        let lease = &lease_file::load(&root, "vm").unwrap()[0];
+        assert!(!lease.pending);
+        after_restart
+            .teardown("vm", &mut VmConfig::default())
+            .await
+            .unwrap();
+        assert_eq!(releases(&state), [uri]);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

@@ -379,7 +379,7 @@ pub struct CloudInit {
     pub user_data: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meta_data: Option<String>,
-    /// Optional NoCloud vendor-data.
+    /// Optional `NoCloud` vendor-data.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vendor_data: Option<String>,
 }

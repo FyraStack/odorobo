@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 use tokio::process::Command;
-use tracing::info;
+use tracing::{info, warn};
 use url::Url;
 
 const CEPH_ID_ENV: &str = "CEPH_ID";
@@ -21,20 +21,19 @@ const CEPH_CLUSTER_ENV: &str = "CEPH_CLUSTER";
 const CEPH_CONFIG_ENV: &str = "CEPH_CONFIG";
 
 fn rbd_extra_args() -> Vec<String> {
-    let mut args = Vec::new();
-    if let Ok(ceph_config) = std::env::var(CEPH_CONFIG_ENV) {
-        args.push(format!("--conf={ceph_config}"));
-    }
-    if let Ok(ceph_id) = std::env::var(CEPH_ID_ENV) {
-        args.push(format!("--id={ceph_id}"));
-    }
-    if let Ok(ceph_key) = std::env::var(CEPH_KEYFILE_ENV) {
-        args.push(format!("--keyfile={ceph_key}"));
-    }
-    if let Ok(ceph_cluster) = std::env::var(CEPH_CLUSTER_ENV) {
-        args.push(format!("--cluster={ceph_cluster}"));
-    }
-    args
+    [
+        ("conf", CEPH_CONFIG_ENV),
+        ("id", CEPH_ID_ENV),
+        ("keyfile", CEPH_KEYFILE_ENV),
+        ("cluster", CEPH_CLUSTER_ENV),
+    ]
+    .into_iter()
+    .filter_map(|(flag, env)| {
+        // an empty `CEPH_ID=` would become `--id=` and break every rbd call
+        let value = std::env::var(env).ok().filter(|value| !value.is_empty())?;
+        Some(format!("--{flag}={value}"))
+    })
+    .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -98,49 +97,70 @@ fn describe_devices(devices: &[&MappedDevice]) -> String {
         .join(", ")
 }
 
-/* krbd only warns when the image is already mapped and then maps it again, and
- * unmapping by spec drops whichever mapping it finds first. so we only own the
- * mapping when the listing after the map shows exactly one head mapping and
- * it's the device the map printed
- *
- * anything else is an error. the caller then probes whether the image is
- * mapped and keeps it as owned with no handle, which release refuses to touch
+/* krbd only warns when the image is already mapped and then maps it again, so
+ * the listing after the map can show more than our mapping. the device the map
+ * printed is still ours either way, and unmap goes by that exact node and
+ * re-checks it maps the image, so we always keep it as the handle. an odd or
+ * failed listing only gets a warning
  */
 fn confirm_map(
     image: &RbdImage,
     stdout: &[u8],
     devices: Result<Vec<MappedDevice>>,
 ) -> Result<Acquisition> {
-    let rbd_path = image.rbd_path();
     let device = printed_device(stdout)
-        .wrap_err_with(|| format!("rbd device map of {rbd_path} succeeded"))?;
-    let devices = devices.wrap_err_with(|| {
-        format!(
-            "rbd device map of {rbd_path} created {} but the double-map check failed",
-            device.display()
-        )
-    })?;
+        .wrap_err_with(|| format!("rbd device map of {} succeeded", image.rbd_path()))?;
+    if let Some(problem) = map_listing_problem(image, &device, devices) {
+        warn!(rbd_path = image.rbd_path(), ?device, "{problem}");
+    }
+    Ok(Acquisition::owned_handle(device))
+}
+
+fn map_listing_problem(
+    image: &RbdImage,
+    device: &Path,
+    devices: Result<Vec<MappedDevice>>,
+) -> Option<String> {
+    let devices = match devices {
+        Ok(devices) => devices,
+        Err(error) => return Some(format!("couldn't list mappings after the map: {error:#}")),
+    };
     let ours: Vec<_> = devices
         .iter()
         .filter(|mapped| mapped.is_head_of(image))
         .collect();
     match ours.as_slice() {
-        [only] if only.device == device => Ok(Acquisition::owned_handle(device)),
-        [] => Err(eyre!(
-            "rbd device map of {rbd_path} reported {} but no mapping is listed",
-            device.display()
-        )),
-        [_] => Err(eyre!(
-            "rbd device map of {rbd_path} reported {} but it's listed at {}",
-            device.display(),
+        [only] if only.device == device => None,
+        [] => Some("the map printed a device but no mapping is listed".to_owned()),
+        [_] => Some(format!(
+            "the map printed a device but it's listed at {}",
             describe_devices(&ours)
         )),
-        _ => Err(eyre!(
-            "{rbd_path} is mapped more than once ({}) after our map created {}; \
-             something else mapped it concurrently",
-            describe_devices(&ours),
-            device.display()
+        _ => Some(format!(
+            "image is mapped more than once ({}), something else mapped it concurrently",
+            describe_devices(&ours)
         )),
+    }
+}
+
+// a pending lease means we might have mapped it right before dying. one head
+// mapping is ours to adopt. several can't be told apart, so leave them alone
+fn adopt_from_listing(image: &RbdImage, devices: &[MappedDevice]) -> Option<Acquisition> {
+    let heads: Vec<_> = devices
+        .iter()
+        .filter(|mapped| mapped.is_head_of(image))
+        .collect();
+    match heads.as_slice() {
+        [] => None,
+        [only] => Some(Acquisition::owned_handle(only.device.clone())),
+        _ => {
+            warn!(
+                rbd_path = image.rbd_path(),
+                devices = describe_devices(&heads),
+                "Can't tell which mapping a pending lease made, leaving them all mapped"
+            );
+            Some(Acquisition::borrowed())
+        }
     }
 }
 
@@ -377,6 +397,15 @@ impl StorageDriver for RbdStorage {
         RbdImage::try_from(uri)?.is_mapped().await
     }
 
+    fn release_needs_handle(&self) -> bool {
+        true
+    }
+
+    async fn adopt(&self, uri: &Url) -> Result<Option<Acquisition>> {
+        let image = RbdImage::try_from(uri)?;
+        Ok(adopt_from_listing(&image, &mapped_devices().await?))
+    }
+
     async fn resolve(&self, uri: &Url, handle: Option<&Path>) -> Result<PathBuf> {
         let image = RbdImage::try_from(uri)?;
         /* map() passes `--options noudev` bc the rbd CLI otherwise waits for a
@@ -526,7 +555,7 @@ mod tests {
         assert_eq!(heads, [PathBuf::from("/dev/rbd0")]);
         // the old whitespace table or a truncated array isn't a listing we trust
         drop(parse_device_list(b"id pool namespace image snap device\n").unwrap_err());
-        assert!(parse_device_list(b"[]\n").unwrap().is_empty());
+        assert_eq!(parse_device_list(b"[]\n").unwrap(), []);
     }
 
     #[test]
@@ -568,38 +597,71 @@ mod tests {
     }
 
     #[test]
-    fn double_map_and_other_odd_map_outcomes_are_errors() {
-        let error = |stdout: &[u8], devices| {
-            format!("{:#}", confirm_map(&image(), stdout, devices).unwrap_err())
-        };
-        let double = error(
-            b"/dev/rbd4\n",
+    fn printed_device_is_kept_even_when_the_listing_looks_wrong() {
+        let owned = Acquisition::owned_handle("/dev/rbd4".into());
+        let device = Path::new("/dev/rbd4");
+        let problem = |devices| map_listing_problem(&image(), device, devices).unwrap();
+        for devices in [
             Ok(vec![
                 mapping("", "-", "/dev/rbd0"),
                 mapping("", "-", "/dev/rbd4"),
             ]),
-        );
+            Ok(vec![]),
+            Ok(vec![mapping("", "-", "/dev/rbd5")]),
+            Err(eyre!("rbd device list timed out")),
+        ] {
+            assert_eq!(
+                confirm_map(&image(), b"/dev/rbd4\n", devices).unwrap(),
+                owned
+            );
+        }
+
+        let double = problem(Ok(vec![
+            mapping("", "-", "/dev/rbd0"),
+            mapping("", "-", "/dev/rbd4"),
+        ]));
         assert!(double.contains("mapped more than once"), "{double}");
         assert!(double.contains("/dev/rbd0, /dev/rbd4"), "{double}");
-
-        let vanished = error(b"/dev/rbd4\n", Ok(vec![]));
+        let vanished = problem(Ok(vec![]));
         assert!(vanished.contains("no mapping is listed"), "{vanished}");
-
-        let elsewhere = error(b"/dev/rbd4\n", Ok(vec![mapping("", "-", "/dev/rbd5")]));
+        let elsewhere = problem(Ok(vec![mapping("", "-", "/dev/rbd5")]));
         assert!(elsewhere.contains("listed at /dev/rbd5"), "{elsewhere}");
+        let check_failed = problem(Err(eyre!("rbd device list timed out")));
+        assert!(check_failed.contains("timed out"), "{check_failed}");
+    }
 
-        let unknown = error(b"", Ok(vec![mapping("", "-", "/dev/rbd4")]));
+    #[test]
+    fn map_without_a_printed_device_is_an_error() {
+        let unknown = format!(
+            "{:#}",
+            confirm_map(&image(), b"", Ok(vec![mapping("", "-", "/dev/rbd4")])).unwrap_err()
+        );
         assert!(
             unknown.contains("instead of a /dev/rbdN device"),
             "{unknown}"
         );
+    }
 
-        let check_failed = error(b"/dev/rbd4\n", Err(eyre!("rbd device list timed out")));
-        assert!(
-            check_failed.contains("double-map check failed"),
-            "{check_failed}"
+    #[test]
+    fn pending_lease_adopts_only_an_unambiguous_head_mapping() {
+        assert_eq!(adopt_from_listing(&image(), &[]), None);
+        assert_eq!(
+            adopt_from_listing(
+                &image(),
+                &[
+                    mapping("", "golden", "/dev/rbd1"),
+                    mapping("", "-", "/dev/rbd3"),
+                ]
+            ),
+            Some(Acquisition::owned_handle("/dev/rbd3".into()))
         );
-        assert!(check_failed.contains("timed out"), "{check_failed}");
+        assert_eq!(
+            adopt_from_listing(
+                &image(),
+                &[mapping("", "-", "/dev/rbd0"), mapping("", "-", "/dev/rbd3")]
+            ),
+            Some(Acquisition::borrowed())
+        );
     }
 
     #[test]

@@ -14,6 +14,10 @@ pub struct PersistedLease {
     pub uri: Url,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handle: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_release: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending: bool,
 }
 
 #[derive(Serialize, Deserialize)]

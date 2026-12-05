@@ -83,6 +83,8 @@ the device with its original CID.
 Cloud Hypervisor's receive API restores the source's device paths and can't
 override the destination config, and Odorobo's transforms don't rewrite the
 incoming stream, so disk mappings and runtime paths have to match across hosts.
+For RBD that means both hosts need Ceph's udev rule, since `/dev/rbdN` numbers
+differ between hosts and only the `/dev/rbd/<pool>/<image>` link matches.
 Live migration of VMs with cloud-init is rejected until the destination seed
 path can be verified.
 
