@@ -44,21 +44,28 @@ that's already taken fails VM creation instead of falling back to another one.
 `GetVMInfo` reports the effective CID in `observed.vsock_guest_cid` and leaves
 `desired.vsock.guest_cid` unset when the agent allocated it.
 
-Each reservation gets its own lease token. Startup rollback, exit recording,
-and delete retries all go through that token, so an old run can't release a
-newer run's lease. A lease stays active, even for the same VM ID, until the
-VMM is known to have exited, and failed startups only roll back after that.
+Each lease records the host boot ID and, once Cloud Hypervisor is spawned, its
+pid and process start time. Whether a lease is active is decided only from
+that record, never from bookkeeping: a lease is active when it's from the
+current boot and either has no pid yet (creation is still in progress) or its
+pid is alive with the same start time. A lease from an earlier boot, or whose
+pid is gone or now belongs to a different process, is inactive. So after the
+VMM exits, the host reboots, or the agent crashes, recreating or deleting the
+VM works without manual recovery. The one exception is an agent crash in the
+short window between reserving a CID and spawning Cloud Hypervisor: with no
+pid to check, that lease stays active until the host reboots.
 
-Each lease also records the host boot ID and, once Cloud Hypervisor is
-spawned, its pid and process start time. A lease counts as exited when the
-agent confirms the exit, when it comes from an earlier boot, or when its
-recorded pid is gone or now belongs to a process with a different start time.
-So after a host reboot or an agent crash, deleting or recreating the VM works
-without manual recovery. The one exception is an agent crash in the short
-window between reserving a CID and spawning Cloud Hypervisor: with no pid to
-check, that lease stays active until the host reboots. Registries written by
-older builds (version 1) never recorded any of this, so their leases are
-treated as coming from an unknown earlier boot.
+A VM ID with an active lease can't be recreated, and its lease can't be
+released, so a CID is never reused while its old VMM might still be running.
+Each reservation also gets its own lease token. A failed startup rolls back by
+removing the lease its token still owns, and a delete releases a lease if it's
+inactive or owned by the deleting run's token. An old run's token can't touch
+a newer run's lease while that lease is active.
+
+The registry format is version 3. Registries from older builds are migrated
+when read: CID assignments are kept, version 1 leases have no holder and are
+inactive, and version 2 leases keep their holder unless they were already
+marked exited.
 
 Before starting a VM, the agent checks its `ch.sock`. If a Cloud Hypervisor
 left over from a crashed agent still answers there, the start is refused and
@@ -81,23 +88,22 @@ identities stable when recovering agents.
 
 Storage teardown only releases what Odorobo acquired. Shared mappings are
 reference-counted within the agent, and mappings that already existed are
-borrowed, never detached. A failed release keeps its cleanup state and blocks
-reuse of that ID until a delete retry succeeds. That state lives in agent
-memory, so after an unclean agent restart, leftover host mappings have to be
-reconciled by hand.
+borrowed, never detached. Each VM's owned leases are also written to
+`storage-leases.json` in its runtime directory, so a restarted agent rebuilds
+the reference counts and still releases them on teardown.
 
-Storage commands run as agent-owned tasks. A caller timing out or getting
-cancelled doesn't abort an in-flight map or logout, and the resource stays
-reserved until the release finishes. Unrelated resources don't wait on each
-other's backend I/O.
+A failed release keeps the VM as a holder and blocks new borrowers of that
+resource until a retry succeeds. The delete retry refuses to run while the
+VM's old VMM process is still alive.
 
-Some outcomes are ambiguous: a map or login command fails but the resource
-shows up anyway, or a release times out and the daemon might still finish it
-later. Odorobo quarantines these and never detaches them automatically, and a
-missing device doesn't count as proof. To clear quarantine, stop the affected
-VMs, reconcile the mappings and sessions with any other users, then restart the
-agent. A restart alone doesn't prove the old VMM exited or that storage is safe
-to detach.
+Operations on the same resource are serialized. Unrelated resources don't wait
+on each other. iSCSI login and RBD map get longer command timeouts than other
+storage commands (150s and 90s).
+
+When an attach or detach command fails, Odorobo checks whether the resource is
+actually present (the iSCSI session in sysfs, or `rbd device list`) and records
+that state instead of guessing. If that check also fails, the error is returned
+and the next attempt checks again.
 
 ## Payload limits
 

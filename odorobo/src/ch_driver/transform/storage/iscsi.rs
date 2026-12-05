@@ -1,29 +1,22 @@
 //! iSCSI initiator transformer for storage backend
 //! resolves iscsi:// URIs by logging into the iSCSI target and returning the local
 //! block device path for the specified target and LUN, e.g. /dev/disk/by-path/ip-*
-use super::{StorageAcquisition, StorageDriver};
+use super::{Ownership, StorageDriver, command, wait_for_device};
 use async_trait::async_trait;
-use serde::Deserialize;
-use stable_eyre::{
-    Result,
-    eyre::{WrapErr, eyre},
-};
+use stable_eyre::{Result, eyre::eyre};
 use std::{
     net::IpAddr,
     path::{Path, PathBuf},
     time::Duration,
 };
 use tokio::process::Command;
-
-#[path = "command.rs"]
-pub(super) mod command;
 use tracing::info;
 use url::Url;
 
 /// Struct representation of an iSCSI target,
 /// parsed from the URI, e.g.
 /// `iscsi://target.example.com:3260/iqn.2024-01.com.example:target1/0` would be parsed into
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct ISCSITarget {
     pub host: String,
     pub iqn: String,
@@ -145,66 +138,42 @@ impl ISCSITarget {
         Ok(matched.map(|(_, target)| target))
     }
 
+    async fn has_matching_session_at(&self, root: &Path) -> Result<bool> {
+        let Some(session) = self.session_by_persistent_portal_at(root).await? else {
+            return Ok(false);
+        };
+        self.ensure_session_matches_reserved_key(&session)?;
+        Ok(true)
+    }
+
     #[tracing::instrument(skip(self))]
-    pub async fn attach(&self) -> Result<StorageAcquisition> {
-        if let Some(acquisition) = self
-            .borrow_existing_session_at(Path::new("/sys/class"))
+    pub async fn attach(&self) -> Result<Ownership> {
+        if self
+            .has_matching_session_at(Path::new("/sys/class"))
             .await?
         {
-            return Ok(acquisition);
+            return Ok(Ownership::Borrowed);
         }
-        // do iscsiadm login to the target, then find the corresponding device path in /dev/disk/by-path
         info!(?self, "Attaching iSCSI target");
-
-        let output = match command::run(
+        let output = command::run_with_timeout(
             Command::new("iscsiadm")
                 .env("LC_ALL", "C")
                 .args(["-m", "node", "-T", &self.iqn, "-p", &self.host, "--login"]),
             "iscsiadm login",
+            command::ISCSI_LOGIN_TIMEOUT,
         )
-        .await
-        {
-            Ok(output) => output,
-            Err(error) => return error.into_acquisition(),
-        };
-        if output.status.success() {
-            if !confirms_exactly_one_new_login(&output.stdout, &self.iqn) {
-                return Ok(StorageAcquisition::uncertain(eyre!(
-                    "iscsiadm exited successfully without confirming a new login"
-                )));
-            }
-            return Ok(self
-                .acquisition_after_login_at(Path::new("/sys/class"))
-                .await);
+        .await?;
+        if !output.status.success() {
+            return Err(eyre!(
+                "iscsiadm login failed (exit {:?}): {}",
+                output.status.code(),
+                String::from_utf8_lossy(&output.stderr)
+            ));
         }
-        let error = eyre!(
-            "iscsiadm login failed (exit {:?}): {}",
-            output.status.code(),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        StorageAcquisition::after_failed_command(error, self.session_exists().await)
-    }
-
-    async fn borrow_existing_session_at(&self, root: &Path) -> Result<Option<StorageAcquisition>> {
-        let Some(session) = self.session_by_persistent_portal_at(root).await? else {
-            return Ok(None);
-        };
-        self.ensure_session_matches_reserved_key(&session)?;
-        Ok(Some(StorageAcquisition::borrowed()))
-    }
-
-    async fn acquisition_after_login_at(&self, root: &Path) -> StorageAcquisition {
-        match self.session_by_persistent_portal_at(root).await {
-            Ok(Some(session)) => match self.ensure_session_matches_reserved_key(&session) {
-                Ok(()) => StorageAcquisition::owned(),
-                Err(error) => StorageAcquisition::uncertain(error),
-            },
-            Ok(None) => StorageAcquisition::uncertain(eyre!(
-                "iscsiadm login succeeded but no matching session is observable"
-            )),
-            Err(error) => StorageAcquisition::uncertain(
-                error.wrap_err("iscsiadm login succeeded but session discovery failed"),
-            ),
+        if confirms_exactly_one_new_login(&output.stdout, &self.iqn) {
+            Ok(Ownership::Owned)
+        } else {
+            Ok(Ownership::Borrowed)
         }
     }
 
@@ -239,17 +208,10 @@ impl ISCSITarget {
             ]),
             "iscsiadm logout",
         )
-        .await
-        .map_err(command::CommandFailure::into_release_report)?;
+        .await?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            if self
-                .session_exists()
-                .await
-                .wrap_err_with(|| format!("iscsiadm logout failed: {stderr}"))?
-            {
-                return Err(eyre!("iscsiadm logout failed: {stderr}"));
-            }
+            return Err(eyre!("iscsiadm logout failed: {stderr}"));
         }
         Ok(())
     }
@@ -368,75 +330,27 @@ async fn portal_matches(
     Ok(false)
 }
 
-impl From<ISCSITarget> for PathBuf {
-    fn from(val: ISCSITarget) -> Self {
-        val.to_device_path()
-    }
-}
-
-impl From<&Url> for ISCSITarget {
-    fn from(uri: &Url) -> Self {
-        let host_ip = uri.host_str().unwrap_or_default().to_owned();
-        let port = uri.port().unwrap_or(3260);
-        let host = format_portal(&host_ip, port);
-        let mut path_segments = uri.path_segments().into_iter().flatten();
-        let iqn = path_segments.next().unwrap_or_default().to_owned();
-        let lun_str = path_segments.next().unwrap_or_default();
-        let lun = lun_str
-            .strip_prefix("lun")
-            .unwrap_or(lun_str)
-            .parse::<u32>()
-            .unwrap_or(0);
-        Self { host, iqn, lun }
-    }
-}
-
-// fn list_iscsi_devices() -> Result<Vec<PathBuf>> {
-//     // simply just list /dev/disk/by-path/ip-* for now
-
-//     let mut devices = Vec::new();
-//     let by_path = Path::new("/dev/disk/by-path");
-//     if by_path.exists() {
-//         for entry in by_path.read_dir()? {
-//             let entry = entry?;
-//             let file_name = entry.file_name();
-//             let file_name_str = file_name.to_string_lossy();
-//             if file_name_str.starts_with("ip-") {
-//                 let device_path = entry.path();
-//                 if device_path.exists() {
-//                     devices.push(device_path);
-//                 }
-//             }
-//         }
-//     }
-//     Ok(devices)
-// }
-
-// /dev/disk/by-path/ip-127.0.0.1:3260-iscsi-iqn.2026-03.com.fyrastack:test-lun-0
-
-impl TryFrom<PathBuf> for ISCSITarget {
+impl TryFrom<&Url> for ISCSITarget {
     type Error = stable_eyre::Report;
 
-    fn try_from(path: PathBuf) -> Result<Self, Self::Error> {
-        let file_name = path.file_name().unwrap_or_default().to_string_lossy();
-        // parse the filename to extract the host, iqn, and lun
-
-        // strip the "ip-" prefix and split by "-iscsi-"
-        let stripped = file_name
-            .strip_prefix("ip-")
-            .ok_or_else(|| eyre!("Device path does not start with 'ip-': {}", path.display()))?;
-
-        let (host_part, rest) = stripped.split_once("-iscsi-").ok_or_else(|| {
-            eyre!(
-                "Failed to parse iSCSI target from device path: {}",
-                path.display()
-            )
-        })?;
-
-        let (iqn_part, lun_part) = rest.rsplit_once("-lun-").unwrap_or((rest, "0"));
-        let host = host_part.to_owned();
-        let iqn = iqn_part.to_owned();
-        let lun = lun_part.parse::<u32>().unwrap_or(0);
+    fn try_from(uri: &Url) -> Result<Self> {
+        let host = uri
+            .host_str()
+            .ok_or_else(|| eyre!("iSCSI URI must have a portal host"))?;
+        let host = format_portal(host, uri.port().unwrap_or(3260));
+        let mut path_segments = uri.path_segments().into_iter().flatten();
+        let iqn = path_segments.next().unwrap_or_default().to_owned();
+        if iqn.is_empty() {
+            return Err(eyre!("iSCSI URI must have a target IQN"));
+        }
+        let lun = match path_segments.next() {
+            None | Some("") => 0,
+            Some(lun) => lun
+                .strip_prefix("lun")
+                .unwrap_or(lun)
+                .parse()
+                .map_err(|_| eyre!("Invalid iSCSI LUN '{lun}' in {uri}"))?,
+        };
         Ok(Self { host, iqn, lun })
     }
 }
@@ -445,13 +359,7 @@ pub struct ISCSIStorage;
 
 impl ISCSIStorage {
     async fn canonical_uri_at(uri: &Url, root: &Path) -> Result<Url> {
-        let target = ISCSITarget::from(uri);
-        if target.iqn.is_empty() {
-            return Err(eyre!("iSCSI URI must have a target IQN"));
-        }
-        if uri.host_str().is_none() {
-            return Err(eyre!("iSCSI URI must have a portal host"));
-        }
+        let target = ISCSITarget::try_from(uri)?;
         let session = target.session_by_persistent_portal_at(root).await?;
         let portal = normalized_portal(&session.as_ref().unwrap_or(&target).host)?;
         let (host, port) = split_portal(&portal)?;
@@ -482,16 +390,20 @@ impl StorageDriver for ISCSIStorage {
     }
 
     fn resource_key(&self, uri: &Url) -> Result<String> {
-        let target = ISCSITarget::from(uri);
+        let target = ISCSITarget::try_from(uri)?;
         Ok(format!("iscsi://{}/{}", target.host, target.iqn))
     }
 
-    async fn acquire(&self, uri: &Url) -> Result<StorageAcquisition> {
-        ISCSITarget::from(uri).attach().await
+    async fn acquire(&self, uri: &Url) -> Result<Ownership> {
+        ISCSITarget::try_from(uri)?.attach().await
+    }
+
+    async fn is_attached(&self, uri: &Url) -> Result<bool> {
+        ISCSITarget::try_from(uri)?.session_exists().await
     }
 
     async fn resolve(&self, uri: &Url) -> Result<PathBuf> {
-        let target = ISCSITarget::from(uri);
+        let target = ISCSITarget::try_from(uri)?;
         let session = target
             .session_by_persistent_portal()
             .await?
@@ -503,24 +415,29 @@ impl StorageDriver for ISCSIStorage {
                 )
             })?;
         target.ensure_session_matches_reserved_key(&session)?;
-        Ok(session.to_device_path())
+        let device = session.to_device_path();
+        if !wait_for_device(&device).await {
+            return Err(eyre!(
+                "iSCSI device {} did not appear after login",
+                device.display()
+            ));
+        }
+        Ok(device)
     }
 
     async fn release(&self, uri: &Url) -> Result<()> {
-        let target = ISCSITarget::from(uri);
-        target.detach().await
+        ISCSITarget::try_from(uri)?.detach().await
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::{ResourceState, StorageDriverTransformer, StorageOwnership};
+    use super::super::StorageDriverTransformer;
     use super::*;
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
-    use tokio::sync::Semaphore;
 
     #[test]
     fn resource_identity_is_session_not_lun_or_disk_id() {
@@ -555,7 +472,8 @@ mod tests {
         tokio::fs::write(connection.join("persistent_port"), "3260\n")
             .await
             .unwrap();
-        let mut target = ISCSITarget::from(&Url::parse("iscsi://127.0.0.1/iqn.test/99").unwrap());
+        let mut target =
+            ISCSITarget::try_from(&Url::parse("iscsi://127.0.0.1/iqn.test/99").unwrap()).unwrap();
         assert!(target.session_exists_at(&root).await.unwrap());
         target.host = "127.0.0.2:3260".to_owned();
         assert!(!target.session_exists_at(&root).await.unwrap());
@@ -594,12 +512,10 @@ mod tests {
         runtime: &'static str,
         logins: AtomicUsize,
         logouts: AtomicUsize,
-        session_created: Semaphore,
-        publish_login: Semaphore,
     }
 
     impl SyntheticStorage {
-        fn new(persistent: &'static str, runtime: &'static str, paused: bool) -> Arc<Self> {
+        fn new(persistent: &'static str, runtime: &'static str) -> Arc<Self> {
             Arc::new(Self {
                 root: std::env::temp_dir()
                     .join(format!("odorobo-iscsi-alias-{}", ulid::Ulid::generate())),
@@ -607,8 +523,6 @@ mod tests {
                 runtime,
                 logins: AtomicUsize::new(0),
                 logouts: AtomicUsize::new(0),
-                session_created: Semaphore::new(0),
-                publish_login: Semaphore::new(usize::from(!paused)),
             })
         }
     }
@@ -627,20 +541,24 @@ mod tests {
             ISCSIStorage.resource_key(uri)
         }
 
-        async fn acquire(&self, uri: &Url) -> Result<StorageAcquisition> {
-            let target = ISCSITarget::from(uri);
-            if let Some(acquisition) = target.borrow_existing_session_at(&self.root).await? {
-                return Ok(acquisition);
+        async fn acquire(&self, uri: &Url) -> Result<Ownership> {
+            let target = ISCSITarget::try_from(uri)?;
+            if target.has_matching_session_at(&self.root).await? {
+                return Ok(Ownership::Borrowed);
             }
             self.logins.fetch_add(1, Ordering::SeqCst);
             synthetic_session(&self.root, 17, self.persistent, Some(self.runtime)).await;
-            self.session_created.add_permits(1);
-            self.publish_login.acquire().await.unwrap().forget();
-            Ok(target.acquisition_after_login_at(&self.root).await)
+            Ok(Ownership::Owned)
+        }
+
+        async fn is_attached(&self, uri: &Url) -> Result<bool> {
+            ISCSITarget::try_from(uri)?
+                .session_exists_at(&self.root)
+                .await
         }
 
         async fn resolve(&self, uri: &Url) -> Result<PathBuf> {
-            let target = ISCSITarget::from(uri);
+            let target = ISCSITarget::try_from(uri)?;
             let session = target
                 .session_by_persistent_portal_at(&self.root)
                 .await?
@@ -650,7 +568,7 @@ mod tests {
         }
 
         async fn release(&self, uri: &Url) -> Result<()> {
-            let target = ISCSITarget::from(uri);
+            let target = ISCSITarget::try_from(uri)?;
             let session = target
                 .session_by_persistent_portal_at(&self.root)
                 .await?
@@ -663,12 +581,12 @@ mod tests {
         }
     }
 
-    fn synthetic_transformer(state: &Arc<SyntheticStorage>) -> Arc<StorageDriverTransformer> {
-        Arc::new(StorageDriverTransformer {
+    fn synthetic_transformer(state: &Arc<SyntheticStorage>) -> StorageDriverTransformer {
+        StorageDriverTransformer {
             registry: Arc::default(),
             lease_root: None,
             ..StorageDriverTransformer::new().with_backend(Arc::clone(state))
-        })
+        }
     }
 
     async fn resolve_synthetic(
@@ -684,7 +602,7 @@ mod tests {
 
     #[tokio::test]
     async fn redirected_owner_and_alias_share_the_key_reserved_before_login() {
-        let state = SyntheticStorage::new("192.0.2.17", "192.0.2.18", false);
+        let state = SyntheticStorage::new("192.0.2.17", "192.0.2.18");
         let transform = synthetic_transformer(&state);
         let owner_uri = Url::parse("iscsi://192.0.2.17/iqn.test/0?id=owner").unwrap();
         let before_login = ISCSIStorage::canonical_uri_at(&owner_uri, &state.root)
@@ -702,17 +620,14 @@ mod tests {
             path,
             PathBuf::from("/dev/disk/by-path/ip-192.0.2.17:3260-iscsi-iqn.test-lun-1")
         );
-        {
-            let ledger = transform.registry.lock().await;
-            assert_eq!(ledger.resources.len(), 1);
-            assert_eq!(ledger.resources[&reserved_key].references, 2);
-            assert!(matches!(
-                ledger.resources[&reserved_key].ownership,
-                StorageOwnership::Owned
-            ));
-            assert_eq!(ledger.leases["owner"], ledger.leases["borrower"]);
-            drop(ledger);
-        };
+        assert_eq!(transform.lock().slots.len(), 1);
+        assert_eq!(
+            transform.holders(&reserved_key).await,
+            Some((
+                Ownership::Owned,
+                vec!["borrower".to_owned(), "owner".to_owned()]
+            ))
+        );
         transform.release_vm("owner").await.unwrap();
         assert_eq!(state.logouts.load(Ordering::SeqCst), 0);
         assert_eq!(
@@ -724,63 +639,13 @@ mod tests {
         transform.release_vm("borrower").await.unwrap();
         assert_eq!(state.logouts.load(Ordering::SeqCst), 1);
         assert_eq!(state.logins.load(Ordering::SeqCst), 1);
-        assert!(transform.registry.lock().await.resources.is_empty());
-        tokio::fs::remove_dir_all(&state.root).await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn runtime_alias_joins_acquiring_owner_even_after_owner_waiter_cancels() {
-        let state = SyntheticStorage::new("192.0.2.17", "192.0.2.18", true);
-        let transform = synthetic_transformer(&state);
-        let owner_transform = Arc::clone(&transform);
-        let owner = tokio::spawn(async move {
-            resolve_synthetic(&owner_transform, "owner", "iscsi://192.0.2.17/iqn.test/0").await
-        });
-        tokio::time::timeout(Duration::from_secs(5), state.session_created.acquire())
-            .await
-            .unwrap()
-            .unwrap()
-            .forget();
-        owner.abort();
-        drop(owner.await);
-        let borrower_transform = Arc::clone(&transform);
-        let mut borrower = tokio::spawn(async move {
-            resolve_synthetic(
-                &borrower_transform,
-                "borrower",
-                "iscsi://192.0.2.18/iqn.test/1",
-            )
-            .await
-        });
-        let _elapsed = tokio::time::timeout(Duration::from_millis(25), &mut borrower)
-            .await
-            .unwrap_err();
-        {
-            let ledger = transform.registry.lock().await;
-            assert_eq!(ledger.resources.len(), 1);
-            assert!(matches!(
-                ledger.resources.values().next().unwrap().state,
-                ResourceState::Acquiring(_)
-            ));
-            drop(ledger);
-        };
-        state.publish_login.add_permits(1);
-        tokio::time::timeout(Duration::from_secs(5), borrower)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        transform.release_vm("owner").await.unwrap();
-        assert_eq!(state.logouts.load(Ordering::SeqCst), 0);
-        transform.release_vm("borrower").await.unwrap();
-        assert_eq!(state.logouts.load(Ordering::SeqCst), 1);
-        assert_eq!(state.logins.load(Ordering::SeqCst), 1);
+        assert_eq!(transform.lock().slots.len(), 0);
         tokio::fs::remove_dir_all(&state.root).await.unwrap();
     }
 
     #[tokio::test]
     async fn external_redirected_session_is_borrowed_under_one_persistent_key() {
-        let state = SyntheticStorage::new("192.0.2.17", "192.0.2.18", false);
+        let state = SyntheticStorage::new("192.0.2.17", "192.0.2.18");
         synthetic_session(&state.root, 17, state.persistent, Some(state.runtime)).await;
         let transform = synthetic_transformer(&state);
         resolve_synthetic(&transform, "first", "iscsi://192.0.2.17/iqn.test/0")
@@ -789,20 +654,22 @@ mod tests {
         resolve_synthetic(&transform, "second", "iscsi://192.0.2.18/iqn.test/1")
             .await
             .unwrap();
-        {
-            let ledger = transform.registry.lock().await;
-            assert_eq!(ledger.resources.len(), 1);
-            let resource = ledger.resources.values().next().unwrap();
-            assert_eq!(resource.references, 2);
-            assert!(matches!(resource.ownership, StorageOwnership::Borrowed));
-            drop(ledger);
-        };
+        let key = transform.lock().slots.keys().next().cloned().unwrap();
+        assert_eq!(transform.lock().slots.len(), 1);
+        assert_eq!(
+            transform.holders(&key).await,
+            Some((
+                Ownership::Borrowed,
+                vec!["first".to_owned(), "second".to_owned()]
+            ))
+        );
         transform.release_vm("first").await.unwrap();
         transform.release_vm("second").await.unwrap();
         assert_eq!(state.logins.load(Ordering::SeqCst), 0);
         assert_eq!(state.logouts.load(Ordering::SeqCst), 0);
         assert!(
-            ISCSITarget::from(&Url::parse("iscsi://192.0.2.17/iqn.test/0").unwrap())
+            ISCSITarget::try_from(&Url::parse("iscsi://192.0.2.17/iqn.test/0").unwrap())
+                .unwrap()
                 .session_exists_at(&state.root)
                 .await
                 .unwrap()
@@ -812,7 +679,7 @@ mod tests {
 
     #[tokio::test]
     async fn hostname_owner_and_connected_alias_keep_the_prelogin_hostname_key() {
-        let state = SyntheticStorage::new("missing-odorobo-node.invalid", "192.0.2.18", false);
+        let state = SyntheticStorage::new("missing-odorobo-node.invalid", "192.0.2.18");
         let transform = synthetic_transformer(&state);
         let owner = "iscsi://missing-odorobo-node.invalid/iqn.test/0";
         let before = ISCSIStorage::canonical_uri_at(&Url::parse(owner).unwrap(), &state.root)
@@ -842,7 +709,8 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("odorobo-iscsi-dns-{}", ulid::Ulid::generate()));
         synthetic_session(&root, 17, "localhost\n", Some("127.0.0.1\n")).await;
-        let target = ISCSITarget::from(&Url::parse("iscsi://127.0.0.1/iqn.test/99").unwrap());
+        let target =
+            ISCSITarget::try_from(&Url::parse("iscsi://127.0.0.1/iqn.test/99").unwrap()).unwrap();
         let session = target
             .session_by_persistent_portal_at(&root)
             .await
@@ -857,7 +725,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn identity_change_between_canonicalization_and_acquisition_is_not_borrowed_or_owned() {
+    async fn identity_change_between_canonicalization_and_acquisition_is_refused() {
         let root =
             std::env::temp_dir().join(format!("odorobo-iscsi-key-race-{}", ulid::Ulid::generate()));
         let requested = Url::parse("iscsi://192.0.2.17/iqn.test/0").unwrap();
@@ -871,21 +739,15 @@ mod tests {
             Some("192.0.2.17"),
         )
         .await;
-        let target = ISCSITarget::from(&before);
+        let target = ISCSITarget::try_from(&before).unwrap();
         assert!(
             target
-                .borrow_existing_session_at(&root)
+                .has_matching_session_at(&root)
                 .await
-                .err()
-                .unwrap()
+                .unwrap_err()
                 .to_string()
                 .contains("session identity changed")
         );
-        let after_login = target.acquisition_after_login_at(&root).await;
-        assert!(matches!(
-            after_login.ownership,
-            StorageOwnership::Uncertain(_)
-        ));
         let after = ISCSIStorage::canonical_uri_at(&requested, &root)
             .await
             .unwrap();
@@ -893,13 +755,13 @@ mod tests {
             ISCSIStorage.resource_key(&before).unwrap(),
             ISCSIStorage.resource_key(&after).unwrap()
         );
-        let canonical_target = ISCSITarget::from(&after);
-        let borrowed = canonical_target
-            .borrow_existing_session_at(&root)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(matches!(borrowed.ownership, StorageOwnership::Borrowed));
+        let canonical_target = ISCSITarget::try_from(&after).unwrap();
+        assert!(
+            canonical_target
+                .has_matching_session_at(&root)
+                .await
+                .unwrap()
+        );
         assert!(
             target
                 .ensure_session_matches_reserved_key(&canonical_target)
@@ -936,7 +798,8 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("odorobo-iscsi-runtime-{}", ulid::Ulid::generate()));
         synthetic_session(&root, 17, "localhost\n", Some("192.0.2.17\n")).await;
-        let old = ISCSITarget::from(&Url::parse("iscsi://192.0.2.17/iqn.test/0").unwrap());
+        let old =
+            ISCSITarget::try_from(&Url::parse("iscsi://192.0.2.17/iqn.test/0").unwrap()).unwrap();
         assert_eq!(
             old.session_by_persistent_portal_at(&root)
                 .await
@@ -945,7 +808,8 @@ mod tests {
                 .host,
             "localhost:3260"
         );
-        let new = ISCSITarget::from(&Url::parse("iscsi://127.0.0.1/iqn.test/0").unwrap());
+        let new =
+            ISCSITarget::try_from(&Url::parse("iscsi://127.0.0.1/iqn.test/0").unwrap()).unwrap();
         assert!(!new.session_exists_at(&root).await.unwrap());
         tokio::fs::write(
             root.join("iscsi_connection/connection17:0/persistent_address"),
@@ -974,7 +838,8 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("odorobo-iscsi-unknown-{}", ulid::Ulid::generate()));
         synthetic_session(&root, 17, "missing-odorobo-node.invalid\n", None).await;
-        let target = ISCSITarget::from(&Url::parse("iscsi://127.0.0.1/iqn.test/0").unwrap());
+        let target =
+            ISCSITarget::try_from(&Url::parse("iscsi://127.0.0.1/iqn.test/0").unwrap()).unwrap();
         drop(target.session_exists_at(&root).await.unwrap_err());
         tokio::fs::remove_dir_all(root).await.unwrap();
     }
@@ -990,14 +855,16 @@ mod tests {
         tokio::fs::create_dir_all(&unreadable_address)
             .await
             .unwrap();
-        let target = ISCSITarget::from(&Url::parse("iscsi://127.0.0.1/iqn.test/0").unwrap());
+        let target =
+            ISCSITarget::try_from(&Url::parse("iscsi://127.0.0.1/iqn.test/0").unwrap()).unwrap();
         let session = target
             .session_by_persistent_portal_at(&root)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(session.host, "127.0.0.1:3260");
-        let other = ISCSITarget::from(&Url::parse("iscsi://127.0.0.2/iqn.test/0").unwrap());
+        let other =
+            ISCSITarget::try_from(&Url::parse("iscsi://127.0.0.2/iqn.test/0").unwrap()).unwrap();
         drop(other.session_exists_at(&root).await.unwrap_err());
         tokio::fs::remove_dir_all(root).await.unwrap();
     }
@@ -1053,7 +920,8 @@ mod tests {
             std::env::temp_dir().join(format!("odorobo-iscsi-multiple-{}", ulid::Ulid::generate()));
         synthetic_session(&root, 17, "127.0.0.1\n", Some("127.0.0.1\n")).await;
         synthetic_session(&root, 18, "localhost\n", Some("127.0.0.1\n")).await;
-        let target = ISCSITarget::from(&Url::parse("iscsi://127.0.0.1/iqn.test/0").unwrap());
+        let target =
+            ISCSITarget::try_from(&Url::parse("iscsi://127.0.0.1/iqn.test/0").unwrap()).unwrap();
         assert!(
             target
                 .session_by_persistent_portal_at(&root)
@@ -1081,23 +949,11 @@ mod tests {
 
     #[test]
     fn ipv6_portals_preserve_brackets_for_device_and_cli() {
-        let target = ISCSITarget::from(&Url::parse("iscsi://[::1]/iqn.test/0").unwrap());
+        let target =
+            ISCSITarget::try_from(&Url::parse("iscsi://[::1]/iqn.test/0").unwrap()).unwrap();
         assert_eq!(target.host, "[::1]:3260");
         assert_eq!(split_portal(&target.host).unwrap(), ("::1", 3260));
         assert_eq!(format_portal("::1", 3260), "[::1]:3260");
-    }
-
-    #[test]
-    fn test_iscsi_target_parsing_from_path() {
-        let path = PathBuf::from(
-            "/dev/disk/by-path/ip-127.0.0.1:3260-iscsi-iqn.2026-03.com.fyrastack:test-lun-0",
-        );
-        let target = ISCSITarget::try_from(path).unwrap();
-        println!("{target:?}");
-
-        assert_eq!(target.host, "127.0.0.1:3260");
-        assert_eq!(target.iqn, "iqn.2026-03.com.fyrastack:test");
-        assert_eq!(target.lun, 0);
     }
 
     #[test]
@@ -1105,14 +961,14 @@ mod tests {
         let uri =
             Url::parse("iscsi://target.example.com:3260/iqn.2024-01.com.example:target1/lun0")
                 .unwrap();
-        let target = ISCSITarget::from(&uri);
+        let target = ISCSITarget::try_from(&uri).unwrap();
         println!("{target:?}");
         assert_eq!(target.host, "target.example.com:3260");
         assert_eq!(target.iqn, "iqn.2024-01.com.example:target1");
         assert_eq!(target.lun, 0);
         let uri2 =
             Url::parse("iscsi://target.example.com/iqn.2024-01.com.example:target1/0").unwrap();
-        let target2 = ISCSITarget::from(&uri2);
+        let target2 = ISCSITarget::try_from(&uri2).unwrap();
         println!("{target2:?}");
         assert_eq!(target2.host, "target.example.com:3260");
         assert_eq!(target2.iqn, "iqn.2024-01.com.example:target1");
@@ -1123,7 +979,7 @@ mod tests {
     fn test_iscsi_lossless_conversion() {
         let uri = Url::parse("iscsi://target.example.com:3260/iqn.2024-01.com.example:target1/0")
             .unwrap();
-        let target = ISCSITarget::from(&uri);
+        let target = ISCSITarget::try_from(&uri).unwrap();
         let reconstructed_uri = format!("iscsi://{}/{}/{}", target.host, target.iqn, target.lun);
         assert_eq!(uri.as_str(), reconstructed_uri);
     }
@@ -1133,34 +989,10 @@ mod tests {
         let uri =
             Url::parse("iscsi://target.example.com:3260/iqn.2026-03.com.fyrastack:test/0").unwrap();
         let actual_device_path = "/dev/disk/by-path/ip-target.example.com:3260-iscsi-iqn.2026-03.com.fyrastack:test-lun-0";
-        let target = ISCSITarget::from(&uri);
+        let target = ISCSITarget::try_from(&uri).unwrap();
         let device_path = target.to_device_path().display().to_string();
         println!("Device path: {device_path}");
         assert_eq!(device_path, actual_device_path);
-    }
-
-    #[test]
-    fn test_iscsi_iqn_with_dashes_from_path() {
-        // IQN containing dashes (e.g. multi-word image names like "test-disk")
-        let path = PathBuf::from(
-            "/dev/disk/by-path/ip-127.0.0.1:3260-iscsi-iqn.2026-03.com.fyrastack:test-disk-lun-0",
-        );
-        let target = ISCSITarget::try_from(path).unwrap();
-        assert_eq!(target.host, "127.0.0.1:3260");
-        assert_eq!(target.iqn, "iqn.2026-03.com.fyrastack:test-disk");
-        assert_eq!(target.lun, 0);
-    }
-
-    #[test]
-    fn test_iscsi_nonzero_lun_from_path() {
-        // LUN > 0 must not be silently truncated to 0
-        let path = PathBuf::from(
-            "/dev/disk/by-path/ip-192.168.1.1:3260-iscsi-iqn.2026-03.com.fyrastack:boot-lun-2",
-        );
-        let target = ISCSITarget::try_from(path).unwrap();
-        assert_eq!(target.host, "192.168.1.1:3260");
-        assert_eq!(target.iqn, "iqn.2026-03.com.fyrastack:boot");
-        assert_eq!(target.lun, 2);
     }
 
     #[test]
@@ -1168,28 +1000,26 @@ mod tests {
         // both numeric (/1) and prefixed (/lun1) URI forms for LUN > 0
         let uri_numeric =
             Url::parse("iscsi://target.example.com:3260/iqn.2026-03.com.fyrastack:boot/1").unwrap();
-        let t1 = ISCSITarget::from(&uri_numeric);
+        let t1 = ISCSITarget::try_from(&uri_numeric).unwrap();
         assert_eq!(t1.lun, 1);
 
         let uri_prefixed =
             Url::parse("iscsi://target.example.com:3260/iqn.2026-03.com.fyrastack:boot/lun1")
                 .unwrap();
-        let t2 = ISCSITarget::from(&uri_prefixed);
+        let t2 = ISCSITarget::try_from(&uri_prefixed).unwrap();
         assert_eq!(t2.lun, 1);
     }
 
     #[test]
-    fn test_iscsi_device_path_roundtrip() {
-        // device_path → TryFrom<PathBuf> → same ISCSITarget fields
-        let original = ISCSITarget {
-            host: "10.0.0.1:3260".to_owned(),
-            iqn: "iqn.2026-03.com.fyrastack:test-disk".to_owned(),
-            lun: 3,
-        };
-        let device_path = original.to_device_path();
-        let parsed = ISCSITarget::try_from(PathBuf::from(&device_path)).unwrap();
-        assert_eq!(parsed.host, original.host);
-        assert_eq!(parsed.iqn, original.iqn);
-        assert_eq!(parsed.lun, original.lun);
+    fn invalid_lun_is_an_error_not_lun_zero() {
+        for lun in ["lunx", "abc", "-1"] {
+            let uri = Url::parse(&format!("iscsi://127.0.0.1/iqn.test/{lun}")).unwrap();
+            assert!(
+                ISCSITarget::try_from(&uri)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Invalid iSCSI LUN")
+            );
+        }
     }
 }

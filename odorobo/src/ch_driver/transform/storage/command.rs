@@ -1,43 +1,17 @@
-use super::super::StorageAcquisition;
-use stable_eyre::{Report, Result, eyre::eyre};
+use stable_eyre::{Result, eyre::eyre};
 use std::{process::Output, process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
     process::{Child, Command},
 };
 
-const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+// open-iscsi defaults retry a login for about 120s before giving up
+pub const ISCSI_LOGIN_TIMEOUT: Duration = Duration::from_secs(150);
+// krbd waits up to its 60s mount_timeout for the cluster during a map
+pub const RBD_MAP_TIMEOUT: Duration = Duration::from_secs(90);
 const REAP_TIMEOUT: Duration = Duration::from_secs(2);
 const OUTPUT_LIMIT: usize = 64 * 1024;
-
-pub(in crate::ch_driver::transform::storage) enum CommandFailure {
-    BeforeSpawn(Report),
-    Uncertain(Report),
-}
-
-impl CommandFailure {
-    pub(in crate::ch_driver::transform::storage) fn into_report(self) -> Report {
-        match self {
-            Self::BeforeSpawn(error) | Self::Uncertain(error) => error,
-        }
-    }
-
-    pub(in crate::ch_driver::transform::storage) fn into_release_report(self) -> Report {
-        match self {
-            Self::BeforeSpawn(error) => error,
-            Self::Uncertain(error) => super::super::uncertain_release(error),
-        }
-    }
-
-    pub(in crate::ch_driver::transform::storage) fn into_acquisition(
-        self,
-    ) -> Result<StorageAcquisition> {
-        match self {
-            Self::BeforeSpawn(error) => Err(error),
-            Self::Uncertain(error) => Ok(StorageAcquisition::uncertain(error)),
-        }
-    }
-}
 
 struct RunningCommand {
     child: Option<Child>,
@@ -93,7 +67,7 @@ impl Drop for RunningCommand {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Truncation {
-    MakesOutcomeUncertain,
+    Rejected,
     Allowed,
 }
 
@@ -107,7 +81,7 @@ async fn capture(
     loop {
         let count = reader.read(&mut buffer).await?;
         if count == 0 {
-            return if truncated && truncation == Truncation::MakesOutcomeUncertain {
+            return if truncated && truncation == Truncation::Rejected {
                 Err(std::io::Error::other("storage CLI output exceeded limit"))
             } else {
                 Ok(output)
@@ -119,27 +93,22 @@ async fn capture(
     }
 }
 
-pub(in crate::ch_driver::transform::storage) async fn run(
-    command: &mut Command,
-    operation: &str,
-) -> std::result::Result<Output, CommandFailure> {
-    run_with_timeout(command, operation, COMMAND_TIMEOUT).await
+pub async fn run(command: &mut Command, operation: &str) -> Result<Output> {
+    run_with_timeout(command, operation, DEFAULT_TIMEOUT).await
 }
 
-async fn run_with_timeout(
+pub async fn run_with_timeout(
     command: &mut Command,
     operation: &str,
     timeout: Duration,
-) -> std::result::Result<Output, CommandFailure> {
+) -> Result<Output> {
     let child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .process_group(0)
         .spawn()
-        .map_err(|error| {
-            CommandFailure::BeforeSpawn(eyre!("Failed to execute {operation}: {error}"))
-        })?;
+        .map_err(|error| eyre!("Failed to execute {operation}: {error}"))?;
     let process_group_id =
         i32::try_from(child.id().expect("spawned child PID")).expect("kernel PID must fit pid_t");
     let mut running = RunningCommand {
@@ -151,7 +120,7 @@ async fn run_with_timeout(
     let stderr = child.stderr.take().expect("piped stderr");
     let output = tokio::time::timeout(timeout, async {
         let (stdout, stderr) = tokio::try_join!(
-            capture(stdout, Truncation::MakesOutcomeUncertain),
+            capture(stdout, Truncation::Rejected),
             capture(stderr, Truncation::Allowed)
         )?;
         let status = child.wait().await?;
@@ -167,11 +136,11 @@ async fn run_with_timeout(
             running.mark_reaped();
             return Ok(output);
         }
-        Ok(Err(error)) => eyre!("Failed to wait for {operation}: {error}; outcome is uncertain"),
-        Err(_) => eyre!("{operation} timed out after {timeout:?}; outcome is uncertain"),
+        Ok(Err(error)) => eyre!("Failed to wait for {operation}: {error}"),
+        Err(_) => eyre!("{operation} timed out after {timeout:?}"),
     };
     running.kill_and_reap().await;
-    Err(CommandFailure::Uncertain(error))
+    Err(error)
 }
 
 #[cfg(test)]
@@ -179,44 +148,18 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn spawn_failure_has_no_acquisition() {
+    async fn spawn_failure_is_an_error() {
         let error = run(
             &mut Command::new("/nonexistent/odorobo-storage-cli"),
             "test spawn",
         )
         .await
-        .err()
-        .unwrap();
-        assert!(matches!(error, CommandFailure::BeforeSpawn(_)));
-        drop(
-            error
-                .into_acquisition()
-                .err()
-                .expect("spawn failure must not acquire"),
-        );
-    }
-
-    #[test]
-    fn only_post_spawn_release_failures_carry_uncertainty_marker() {
-        let before = CommandFailure::BeforeSpawn(eyre!("spawn failed")).into_release_report();
-        assert!(
-            before
-                .downcast_ref::<super::super::super::StorageReleaseUncertain>()
-                .is_none()
-        );
-        for message in ["logout timed out", "unmap wait failed"] {
-            let after = CommandFailure::Uncertain(eyre!(message)).into_release_report();
-            assert!(
-                after
-                    .downcast_ref::<super::super::super::StorageReleaseUncertain>()
-                    .is_some()
-            );
-            assert!(after.to_string().contains(message));
-        }
+        .unwrap_err();
+        assert!(error.to_string().contains("Failed to execute test spawn"));
     }
 
     #[tokio::test]
-    async fn captures_success_and_nonzero_exit_without_inferring_ownership() {
+    async fn captures_success_and_nonzero_exit() {
         for code in [0, 15] {
             let output = run(
                 Command::new("sh")
@@ -225,7 +168,7 @@ mod tests {
                 "test exit",
             )
             .await
-            .unwrap_or_else(|error| panic!("{}", error.into_report()));
+            .unwrap();
             assert_eq!(output.status.code(), Some(code));
             assert_eq!(output.stdout, b"stdout");
             assert_eq!(output.stderr, b"stderr");
@@ -233,7 +176,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn timeout_kills_and_reaps_cli_and_preserves_uncertainty() {
+    async fn timeout_kills_and_reaps_cli() {
         let pid_path = std::env::temp_dir().join(format!(
             "odorobo-storage-command-{}",
             ulid::Ulid::generate()
@@ -246,15 +189,9 @@ mod tests {
             Duration::from_millis(200),
         )
         .await
-        .err()
-        .unwrap();
+        .unwrap_err();
         assert!(start.elapsed() < Duration::from_secs(5));
-        assert!(matches!(error, CommandFailure::Uncertain(_)));
-        let acquisition = error.into_acquisition().unwrap();
-        assert!(matches!(
-            acquisition.ownership,
-            super::super::super::StorageOwnership::Uncertain(_)
-        ));
+        assert!(error.to_string().contains("timed out"));
         let pid: i32 = tokio::fs::read_to_string(&pid_path)
             .await
             .unwrap()
@@ -279,9 +216,8 @@ mod tests {
             Duration::from_millis(200),
         )
         .await
-        .err()
-        .unwrap();
-        assert!(matches!(error, CommandFailure::Uncertain(_)));
+        .unwrap_err();
+        assert!(error.to_string().contains("timed out"));
         assert!(start.elapsed() < Duration::from_secs(5));
     }
 
@@ -292,14 +228,7 @@ mod tests {
             "test output cap",
         )
         .await
-        .err()
-        .unwrap();
-        assert!(matches!(error, CommandFailure::Uncertain(_)));
-        assert!(
-            error
-                .into_report()
-                .to_string()
-                .contains("output exceeded limit")
-        );
+        .unwrap_err();
+        assert!(error.to_string().contains("output exceeded limit"));
     }
 }

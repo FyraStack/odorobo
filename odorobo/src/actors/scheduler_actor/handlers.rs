@@ -132,17 +132,11 @@ impl Message<CreateVM> for SchedulerActor {
                 })
             }
             Ok(CreateVMReply {
-                actor_id,
-                error: Some(error),
-                ..
+                error: Some(error), ..
             }) => {
                 self.mark_delete_owner_seen(VmDeleteOwner::agent(agent_id));
                 self.record_create_dispatch(msg.vmid, agent_id, CreateDispatchOutcome::Rejected);
-                let rejected_actor_id = actor_id
-                    .as_deref()
-                    .and_then(|bytes| ActorId::from_bytes(bytes).ok());
-                self.settle_rejected_create(&target_agent, msg.vmid, rejected_actor_id)
-                    .await;
+                self.settle_rejected_create(&target_agent, msg.vmid).await;
                 Err(eyre!("agent failed to create VM: {error}"))
             }
             Err(error) => {
@@ -158,19 +152,14 @@ impl Message<CreateVM> for SchedulerActor {
 }
 
 impl SchedulerActor {
-    async fn settle_rejected_create(
-        &mut self,
-        agent: &RemoteActorRef<AgentActor>,
-        vmid: Ulid,
-        rejected_actor_id: Option<ActorId>,
-    ) {
+    async fn settle_rejected_create(&mut self, agent: &RemoteActorRef<AgentActor>, vmid: Ulid) {
         let agent_owner = VmDeleteOwner::agent(agent.id());
         match RemoteActorRef::<VMActor>::lookup(vm_actor_id(vmid)).await {
             Ok(None) => {
                 Self::rollback_failed_create(
                     vmid,
                     false,
-                    rejected_actor_id,
+                    None,
                     &mut self.vm_actorid_ulid_map,
                     &mut self.vm_manifests,
                     &mut self.vm_effective_manifests,

@@ -15,7 +15,7 @@ use crate::messages::vm::{
 use crate::{
     ch_driver::{VMInstance, manifest::to_vm_config},
     manifest::VmManifest,
-    vsock_cid::{PublishedRegistryUpdate, VsockCidAllocator, VsockCidReservation, VsockLeaseToken},
+    vsock_cid::{VsockCidAllocator, VsockCidReservation, VsockLeaseToken},
 };
 use kameo::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -56,41 +56,38 @@ impl MigrationState {
 #[error("VM startup cleanup failed: {0}")]
 pub struct FailedStartupCleanup(pub String);
 
-#[derive(Debug)]
-pub struct VMCleanupProof {
-    process_exit_confirmed: AtomicBool,
+#[derive(Debug, Default)]
+pub struct VMCleanupRecord {
+    vmm_pid: std::sync::Mutex<Option<u32>>,
     lease_token: std::sync::Mutex<Option<VsockLeaseToken>>,
 }
 
-impl VMCleanupProof {
-    pub const fn new(process_exit_confirmed: bool) -> Self {
-        Self {
-            process_exit_confirmed: AtomicBool::new(process_exit_confirmed),
-            lease_token: std::sync::Mutex::new(None),
-        }
+impl VMCleanupRecord {
+    pub fn vmm_may_be_running(&self, vsock_cids: &VsockCidAllocator) -> bool {
+        self.vmm_pid()
+            .is_some_and(|pid| vsock_cids.process_may_be_running(pid))
     }
 
-    pub fn process_exit_confirmed(&self) -> bool {
-        self.process_exit_confirmed.load(Ordering::SeqCst)
+    fn vmm_pid(&self) -> Option<u32> {
+        *self.vmm_pid.lock().expect("cleanup record lock poisoned")
     }
 
-    fn set_process_exit_confirmed(&self, confirmed: bool) {
-        self.process_exit_confirmed
-            .store(confirmed, Ordering::SeqCst);
+    fn record_vmm(&self, pid: u32) {
+        *self.vmm_pid.lock().expect("cleanup record lock poisoned") = Some(pid);
     }
 
     pub fn lease_token(&self) -> Option<VsockLeaseToken> {
         *self
             .lease_token
             .lock()
-            .expect("cleanup proof lock poisoned")
+            .expect("cleanup record lock poisoned")
     }
 
-    pub(crate) fn own_lease(&self, token: VsockLeaseToken) {
+    fn own_lease(&self, token: VsockLeaseToken) {
         *self
             .lease_token
             .lock()
-            .expect("cleanup proof lock poisoned") = Some(token);
+            .expect("cleanup record lock poisoned") = Some(token);
     }
 }
 
@@ -306,8 +303,8 @@ pub struct VMActor {
     /// The translated Cloud Hypervisor config lives only in `VMInstance`.
     pub manifest: Option<VmManifest>,
     delete_requested: bool,
-    cleanup_proof: Arc<VMCleanupProof>,
-    vmm_pid: Option<u32>,
+    cleanup: Arc<VMCleanupRecord>,
+    vsock_cids: VsockCidAllocator,
     process_watcher: Option<(
         tokio::sync::oneshot::Sender<()>,
         JoinHandle<std::io::Result<ExitStatus>>,
@@ -315,10 +312,11 @@ pub struct VMActor {
 }
 
 fn allocate_vsock_cid(
+    vsock_cids: &VsockCidAllocator,
     vmid: ulid::Ulid,
     manifest: &mut VmManifest,
     use_observed_cid: bool,
-    cleanup_proof: &VMCleanupProof,
+    cleanup: &VMCleanupRecord,
 ) -> Result<Option<VsockCidReservation>> {
     manifest.validate()?;
     let observed_cid = use_observed_cid
@@ -331,11 +329,8 @@ fn allocate_vsock_cid(
         .flatten();
     if let Some(vsock) = manifest.desired.vsock.as_ref() {
         let requested_cid = migration_vsock_cid(vsock.guest_cid, observed_cid, use_observed_cid)?;
-        let allocator = VsockCidAllocator::from_environment();
-        let reservation = allocator
-            .reserve_with_previous(vmid, requested_cid)
-            .map_err(|error| classify_cid_reservation_error(error, cleanup_proof))?;
-        cleanup_proof.own_lease(reservation.token);
+        let reservation = vsock_cids.reserve(vmid, requested_cid)?;
+        cleanup.own_lease(reservation.token);
         let observed = manifest.observed.get_or_insert_with(Default::default);
         observed.vsock_guest_cid = Some(reservation.cid);
         observed.vsock_socket = Some(
@@ -345,36 +340,21 @@ fn allocate_vsock_cid(
         );
         return Ok(Some(reservation));
     }
-    VsockCidAllocator::from_environment().ensure_no_active_lease(vmid)?;
+    vsock_cids.ensure_no_active_lease(vmid)?;
     Ok(None)
 }
 
 fn record_vmm_process(
+    vsock_cids: &VsockCidAllocator,
     vmid: ulid::Ulid,
     reservation: Option<&VsockCidReservation>,
     vmm_pid: Option<u32>,
-) {
-    let (Some(reservation), Some(pid)) = (reservation, vmm_pid) else {
-        return;
-    };
-    if let Err(error) =
-        VsockCidAllocator::from_environment().record_vmm_process_owned(vmid, reservation.token, pid)
-    {
-        warn!(%vmid, pid, ?error, "failed to record VMM process for vsock lease; it stays active until exit is confirmed or the host reboots");
-    }
-}
-
-fn classify_cid_reservation_error(error: Report, cleanup_proof: &VMCleanupProof) -> Report {
-    if let Some(token) = error
-        .downcast_ref::<PublishedRegistryUpdate>()
-        .and_then(|published| published.reservation_token)
-    {
-        cleanup_proof.own_lease(token);
-        error.wrap_err(FailedStartupCleanup(
-            "vsock CID reservation was published but not durably synced".to_owned(),
-        ))
-    } else {
-        error
+) -> Result<()> {
+    match (reservation, vmm_pid) {
+        (Some(reservation), Some(pid)) => {
+            vsock_cids.record_vmm_process_owned(vmid, reservation.token, pid)
+        }
+        _ => Ok(()),
     }
 }
 
@@ -421,53 +401,42 @@ fn manifest_with_resolved_vsock_cid(manifest: &VmManifest) -> VmManifest {
 }
 
 fn rollback_vsock_cid(
-    allocator: &VsockCidAllocator,
+    vsock_cids: &VsockCidAllocator,
     vmid: ulid::Ulid,
     reservation: Option<VsockCidReservation>,
 ) -> Result<()> {
     if let Some(reservation) = reservation {
-        allocator.rollback(vmid, reservation).map_err(|error| {
-            Report::new(FailedStartupCleanup(format!(
-                "failed to roll back vsock CID reservation: {error}"
-            )))
-        })?;
-    }
-    Ok(())
-}
-
-fn finish_vsock_lease(
-    allocator: &VsockCidAllocator,
-    vmid: ulid::Ulid,
-    lease_token: Option<VsockLeaseToken>,
-    delete: bool,
-) -> Result<()> {
-    if let Some(token) = lease_token {
-        if delete {
-            allocator.release_owned(vmid, token)?;
-        } else {
-            allocator.mark_process_exited_owned(vmid, token)?;
-        }
-    } else if delete {
-        allocator.release_stopped(vmid)?;
+        vsock_cids
+            .release(vmid, Some(reservation.token))
+            .map_err(|error| {
+                Report::new(FailedStartupCleanup(format!(
+                    "failed to roll back vsock CID reservation: {error}"
+                )))
+            })?;
     }
     Ok(())
 }
 
 impl Actor for VMActor {
     // The actor accepts intent; CH conversion happens inside on_start.
-    type Args = (ulid::Ulid, Option<VmManifest>, Arc<VMCleanupProof>);
+    type Args = (
+        ulid::Ulid,
+        Option<VmManifest>,
+        Arc<VMCleanupRecord>,
+        VsockCidAllocator,
+    );
     type Error = Report;
 
     #[tracing::instrument(skip_all)]
     #[allow(clippy::too_many_lines)]
     async fn on_start(
-        (vmid, mut vm_config, cleanup_proof): Self::Args,
+        (vmid, mut vm_config, cleanup, vsock_cids): Self::Args,
         actor_ref: ActorRef<Self>,
     ) -> Result<Self> {
         VMInstance::claim_runtime_dir(&vmid.to_string()).await?;
         let cid_reservation = vm_config
             .as_mut()
-            .map(|manifest| allocate_vsock_cid(vmid, manifest, false, &cleanup_proof))
+            .map(|manifest| allocate_vsock_cid(&vsock_cids, vmid, manifest, false, &cleanup))
             .transpose()?
             .flatten();
         // Boot is manifest intent, not a Cloud Hypervisor default. Preserve it
@@ -485,25 +454,21 @@ impl Actor for VMActor {
         {
             Ok(config) => config,
             Err(error) => {
-                rollback_vsock_cid(
-                    &VsockCidAllocator::from_environment(),
-                    vmid,
-                    cid_reservation,
-                )
-                .map_err(|cleanup_error| cleanup_error.wrap_err(error.to_string()))?;
+                rollback_vsock_cid(&vsock_cids, vmid, cid_reservation)
+                    .map_err(|cleanup_error| cleanup_error.wrap_err(error.to_string()))?;
                 return Err(error);
             }
         };
-        cleanup_proof.set_process_exit_confirmed(false);
-        let mut vmm_pid = None;
+        let mut vmm_recorded = Ok(());
         let mut vminstance = match VMInstance::spawn(
             &vmid.to_string(),
             vm_config_for_ch,
             boot,
             None,
             |pid| {
-                vmm_pid = Some(pid);
-                record_vmm_process(vmid, cid_reservation.as_ref(), Some(pid));
+                cleanup.record_vmm(pid);
+                vmm_recorded =
+                    record_vmm_process(&vsock_cids, vmid, cid_reservation.as_ref(), Some(pid));
             },
         )
         .await
@@ -515,9 +480,10 @@ impl Actor for VMActor {
                     .is_some()
                 {
                     warn!(%vmid, ?error, "retaining runtime files and vsock lease because VMM exit was not confirmed");
-                    return Err(error);
+                    return Err(error.wrap_err(FailedStartupCleanup(
+                        "VMM exit was not confirmed".to_owned(),
+                    )));
                 }
-                cleanup_proof.set_process_exit_confirmed(true);
                 if error.downcast_ref::<FailedStartupCleanup>().is_some() {
                     return Err(error);
                 }
@@ -528,55 +494,32 @@ impl Actor for VMActor {
                         "{error}; failed to clean VM runtime directory: {cleanup_error}"
                     ))));
                 }
-                rollback_vsock_cid(
-                    &VsockCidAllocator::from_environment(),
-                    vmid,
-                    cid_reservation,
-                )
-                .map_err(|cleanup_error| cleanup_error.wrap_err(error.to_string()))?;
+                rollback_vsock_cid(&vsock_cids, vmid, cid_reservation)
+                    .map_err(|cleanup_error| cleanup_error.wrap_err(error.to_string()))?;
                 return Err(error);
             }
         };
 
         let console = Console::default();
-        // A migration receiver has no config yet; its serial socket is created
-        // only when the migrated VM is restored.
-        if vm_config.is_some()
-            && let Err(error) = console
-                .attach_socket(vminstance.console_socket_path())
-                .await
-        {
-            match vminstance.destroy().await {
-                Ok(()) => {
-                    cleanup_proof.set_process_exit_confirmed(true);
-                    rollback_vsock_cid(
-                        &VsockCidAllocator::from_environment(),
-                        vmid,
-                        cid_reservation,
-                    )
-                    .map_err(|cleanup_error| cleanup_error.wrap_err(error.to_string()))?;
-                }
-                Err(cleanup_error) => {
-                    if cleanup_error
-                        .downcast_ref::<super::instance::UnconfirmedProcessExit>()
-                        .is_none()
-                    {
-                        cleanup_proof.set_process_exit_confirmed(true);
-                        if let Err(record_error) = finish_vsock_lease(
-                            &VsockCidAllocator::from_environment(),
-                            vmid,
-                            cleanup_proof.lease_token(),
-                            false,
-                        ) {
-                            warn!(%vmid, ?record_error, "failed to record process exit after console attachment failure");
-                        }
-                    }
-                    warn!(%vmid, ?cleanup_error, "failed to clean VM after console attach failure; retaining vsock CID reservation");
-                    return Err(Report::new(FailedStartupCleanup(format!(
-                        "{error}; {cleanup_error}"
-                    ))));
-                }
+        // a migration receiver has no config yet, so its serial socket doesn't exist
+        // until the migrated VM is restored
+        let setup_result = match vmm_recorded {
+            Ok(()) if vm_config.is_some() => {
+                console
+                    .attach_socket(vminstance.console_socket_path())
+                    .await
             }
+            recorded => recorded,
+        };
+        if let Err(error) = setup_result {
+            if let Err(cleanup_error) = vminstance.destroy().await {
+                warn!(%vmid, ?cleanup_error, "failed to clean VM after startup failure; retaining vsock CID reservation");
+                return Err(Report::new(FailedStartupCleanup(format!(
+                    "{error}; {cleanup_error}"
+                ))));
+            }
+            rollback_vsock_cid(&vsock_cids, vmid, cid_reservation)
+                .map_err(|cleanup_error| cleanup_error.wrap_err(error.to_string()))?;
             return Err(error);
         }
 
@@ -630,8 +573,8 @@ impl Actor for VMActor {
             console,
             manifest: vm_config,
             delete_requested: false,
-            cleanup_proof,
-            vmm_pid,
+            cleanup,
+            vsock_cids,
             process_watcher,
         })
     }
@@ -702,24 +645,21 @@ impl Actor for VMActor {
         }
 
         if process_exited {
-            self.cleanup_proof.set_process_exit_confirmed(true);
             if let Err(error) = self.vm_instance.cleanup_after_stop().await {
                 errors.push(error);
             }
 
-            let allocator = VsockCidAllocator::from_environment();
             if let Some(mut state) = self.migration_state.take()
                 && let Err(error) =
-                    rollback_vsock_cid(&allocator, self.vmid, state.uncommitted_reservation())
+                    rollback_vsock_cid(&self.vsock_cids, self.vmid, state.uncommitted_reservation())
             {
                 errors.push(error);
             }
-            if let Err(error) = finish_vsock_lease(
-                &allocator,
-                self.vmid,
-                self.cleanup_proof.lease_token(),
-                self.delete_requested,
-            ) {
+            if self.delete_requested
+                && let Err(error) = self
+                    .vsock_cids
+                    .release(self.vmid, self.cleanup.lease_token())
+            {
                 errors.push(error);
             }
         }
@@ -736,13 +676,6 @@ impl Actor for VMActor {
                     .join("; ")
             ))),
         }
-    }
-}
-
-// allow conversion from VMActor to VMInstance to call API
-impl From<VMActor> for VMInstance {
-    fn from(actor: VMActor) -> Self {
-        actor.vm_instance
     }
 }
 
@@ -844,17 +777,21 @@ impl Message<MigrateVMReceive> for VMActor {
             };
         }
         let mut prep_manifest = msg.config.clone();
-        let cid_reservation =
-            match allocate_vsock_cid(self.vmid, &mut prep_manifest, true, &self.cleanup_proof) {
-                Ok(reservation) => reservation,
-                Err(error) => {
-                    return MigrateVMReceiveReply {
-                        listening_address: String::new(),
-                        error: Some(error.to_string()),
-                    };
-                }
-            };
-        record_vmm_process(self.vmid, cid_reservation.as_ref(), self.vmm_pid);
+        let cid_reservation = match allocate_vsock_cid(
+            &self.vsock_cids,
+            self.vmid,
+            &mut prep_manifest,
+            true,
+            &self.cleanup,
+        ) {
+            Ok(reservation) => reservation,
+            Err(error) => {
+                return MigrateVMReceiveReply {
+                    listening_address: String::new(),
+                    error: Some(error.to_string()),
+                };
+            }
+        };
 
         let receive_succeeded = Arc::new(AtomicBool::new(false));
         self.migration_state = Some(MigrationState {
@@ -867,6 +804,18 @@ impl Message<MigrateVMReceive> for VMActor {
             uncommitted_cid_reservation: cid_reservation,
             previous_manifest: self.manifest.clone(),
         });
+        if let Err(error) = record_vmm_process(
+            &self.vsock_cids,
+            self.vmid,
+            cid_reservation.as_ref(),
+            self.cleanup.vmm_pid(),
+        ) {
+            ctx.stop();
+            return MigrateVMReceiveReply {
+                listening_address: String::new(),
+                error: Some(error.to_string()),
+            };
+        }
 
         // Translate before opening a receive socket so invalid intent cannot
         // leave behind a migration listener that can never complete.
@@ -999,9 +948,8 @@ impl Message<MigrationFinished> for VMActor {
 #[cfg(test)]
 mod vsock_manifest_tests {
     use super::{
-        FailedStartupCleanup, MigrationState, VMCleanupProof, classify_cid_reservation_error,
-        finish_vsock_lease, manifest_with_resolved_vsock_cid, migration_vsock_cid,
-        rollback_vsock_cid, validate_migration_manifest,
+        FailedStartupCleanup, MigrationState, VMCleanupRecord, manifest_with_resolved_vsock_cid,
+        migration_vsock_cid, rollback_vsock_cid, validate_migration_manifest,
     };
     use crate::manifest::{ObservedState, ObservedStatus, VmManifest};
     use crate::vsock_cid::VsockCidAllocator;
@@ -1015,81 +963,14 @@ mod vsock_manifest_tests {
         let registry_path = directory.join("registry.json");
         let allocator = VsockCidAllocator::new(&registry_path);
         let vmid = ulid::Ulid::generate();
-        let reservation = allocator.reserve_with_previous(vmid, Some(42)).unwrap();
+        let reservation = allocator.reserve(vmid, Some(42)).unwrap();
         let valid_registry = std::fs::read(&registry_path).unwrap();
         std::fs::write(&registry_path, b"invalid registry").unwrap();
         let error = rollback_vsock_cid(&allocator, vmid, Some(reservation)).unwrap_err();
         assert!(error.downcast_ref::<FailedStartupCleanup>().is_some());
         std::fs::write(&registry_path, valid_registry).unwrap();
-        allocator
-            .mark_process_exited_owned(vmid, reservation.token)
-            .unwrap();
-        allocator.release_owned(vmid, reservation.token).unwrap();
-        assert_eq!(
-            allocator.reserve_with_previous(vmid, Some(42)).unwrap().cid,
-            42
-        );
-        std::fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[test]
-    fn rejected_receiver_exit_does_not_mark_older_active_lease_stopped() {
-        let directory = std::env::temp_dir().join(format!(
-            "odorobo-rejected-receiver-{}",
-            ulid::Ulid::generate()
-        ));
-        let allocator = VsockCidAllocator::new(directory.join("registry.json"));
-        let vmid = ulid::Ulid::generate();
-        let reservation = allocator.reserve_with_previous(vmid, Some(47)).unwrap();
-        drop(allocator.reserve_with_previous(vmid, Some(47)).unwrap_err());
-        finish_vsock_lease(&allocator, vmid, None, false).unwrap();
-        drop(allocator.release_stopped(vmid).unwrap_err());
-        drop(finish_vsock_lease(&allocator, vmid, None, true).unwrap_err());
-        drop(allocator.ensure_no_active_lease(vmid).unwrap_err());
-        finish_vsock_lease(&allocator, vmid, Some(reservation.token), false).unwrap();
-        allocator.ensure_no_active_lease(vmid).unwrap();
-        assert!(allocator.release_stopped(vmid).unwrap());
-        std::fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[test]
-    fn ordinary_reservation_rejection_never_claims_cleanup_ownership() {
-        let proof = VMCleanupProof::new(true);
-        let error =
-            classify_cid_reservation_error(stable_eyre::Report::msg("active lease"), &proof);
-        assert!(error.downcast_ref::<FailedStartupCleanup>().is_none());
-        assert_eq!(proof.lease_token(), None);
-    }
-
-    #[test]
-    fn postpublication_failure_retains_owned_token_and_cleanup_marker_for_agent() {
-        let directory = std::env::temp_dir().join(format!(
-            "odorobo-published-ownership-{}",
-            ulid::Ulid::generate()
-        ));
-        let allocator = VsockCidAllocator::new(directory.join("registry.json"));
-        let vmid = ulid::Ulid::generate();
-        let reservation = allocator.reserve_with_previous(vmid, Some(42)).unwrap();
-        let proof = VMCleanupProof::new(true);
-        let error = classify_cid_reservation_error(
-            stable_eyre::Report::new(crate::vsock_cid::PublishedRegistryUpdate {
-                source: std::io::Error::other("directory sync failed"),
-                reservation_token: Some(reservation.token),
-            })
-            .wrap_err("reserve failed"),
-            &proof,
-        );
-        assert!(error.downcast_ref::<FailedStartupCleanup>().is_some());
-        assert!(
-            error
-                .downcast_ref::<crate::vsock_cid::PublishedRegistryUpdate>()
-                .is_some()
-        );
-        assert!(proof.process_exit_confirmed());
-        assert_eq!(proof.lease_token(), Some(reservation.token));
-        finish_vsock_lease(&allocator, vmid, proof.lease_token(), false).unwrap();
-        finish_vsock_lease(&allocator, vmid, proof.lease_token(), true).unwrap();
-        assert!(!allocator.release_stopped(vmid).unwrap());
+        rollback_vsock_cid(&allocator, vmid, Some(reservation)).unwrap();
+        assert_eq!(allocator.reserve(vmid, Some(42)).unwrap().cid, 42);
         std::fs::remove_dir_all(directory).unwrap();
     }
 
@@ -1149,6 +1030,17 @@ mod vsock_manifest_tests {
     }
 
     #[test]
+    fn cleanup_record_only_reports_a_live_vmm_as_running() {
+        let vsock_cids = VsockCidAllocator::new(std::env::temp_dir().join("unused.json"));
+        let cleanup = VMCleanupRecord::default();
+        assert!(!cleanup.vmm_may_be_running(&vsock_cids));
+        cleanup.record_vmm(std::process::id());
+        assert!(cleanup.vmm_may_be_running(&vsock_cids));
+        cleanup.record_vmm(u32::MAX);
+        assert!(!cleanup.vmm_may_be_running(&vsock_cids));
+    }
+
+    #[test]
     fn successful_receive_commits_cid_before_notification_is_delivered() {
         use std::sync::{
             Arc,
@@ -1160,7 +1052,7 @@ mod vsock_manifest_tests {
         ));
         let allocator = VsockCidAllocator::new(directory.join("registry.json"));
         let vmid = ulid::Ulid::generate();
-        let reservation = allocator.reserve_with_previous(vmid, Some(47)).unwrap();
+        let reservation = allocator.reserve(vmid, Some(47)).unwrap();
         let receive_succeeded = Arc::new(AtomicBool::new(false));
         let mut state = MigrationState {
             listening_address: String::new(),
@@ -1174,8 +1066,7 @@ mod vsock_manifest_tests {
         };
         receive_succeeded.store(true, Ordering::SeqCst);
         rollback_vsock_cid(&allocator, vmid, state.uncommitted_reservation()).unwrap();
-        finish_vsock_lease(&allocator, vmid, Some(reservation.token), false).unwrap();
-        assert_eq!(allocator.reserve_with_previous(vmid, None).unwrap().cid, 47);
+        drop(allocator.ensure_no_active_lease(vmid).unwrap_err());
         std::fs::remove_dir_all(directory).unwrap();
     }
 

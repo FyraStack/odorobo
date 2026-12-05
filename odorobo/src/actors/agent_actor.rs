@@ -1,6 +1,6 @@
 use crate::{
     ch_driver::{
-        actor::{VMActor, VMCleanupProof},
+        actor::{FailedStartupCleanup, VMActor, VMCleanupRecord},
         transform::{ConfigTransform, storage::StorageDriverTransformer},
     },
     config::Config,
@@ -21,7 +21,7 @@ use crate::{
     networking::actor::NetworkAgentActor,
     types::ObjectMetadata,
     utils::actor_names::{NETWORK, VM, vm_actor_id},
-    vsock_cid::{ActiveVsockLease, VsockCidAllocator},
+    vsock_cid::VsockCidAllocator,
 };
 use ahash::AHashMap;
 use bytesize::ByteSize;
@@ -39,7 +39,7 @@ pub struct VMCacheData {
     config: VmManifest,
     vcpus: u32,
     memory_bytes: u64,
-    cleanup_proof: Arc<VMCleanupProof>,
+    cleanup: Arc<VMCleanupRecord>,
 }
 
 #[derive(RemoteActor)]
@@ -52,64 +52,22 @@ pub struct AgentActor {
     status_history: StatusChangeHistory,
     pub config: Config,
     pub vms: AHashMap<Ulid, VMCacheData>,
-    vm_ids_blocked_until_delete: AHashMap<Ulid, Arc<VMCleanupProof>>,
+    vm_ids_blocked_until_delete: AHashMap<Ulid, Arc<VMCleanupRecord>>,
+    vsock_cids: VsockCidAllocator,
     // pub network_actor: ActorRef<NetworkAgentActor>,
     pub metadata: ObjectMetadata,
 }
 
 fn startup_cleanup_failed(result: &Result<(), kameo::error::HookError<&Report>>) -> bool {
     match result {
-        Err(kameo::error::HookError::Error(error)) => error
-            .downcast_ref::<crate::ch_driver::actor::FailedStartupCleanup>()
-            .is_some(),
+        Err(kameo::error::HookError::Error(error)) => {
+            error.downcast_ref::<FailedStartupCleanup>().is_some()
+        }
         _ => false,
     }
 }
 
-fn persist_cleanup_exit(
-    allocator: &VsockCidAllocator,
-    vmid: Ulid,
-    proof: &VMCleanupProof,
-) -> Result<()> {
-    if !proof.process_exit_confirmed() {
-        return Err(Report::msg("VM process exit was not confirmed"));
-    }
-    proof.lease_token().map_or_else(
-        || allocator.ensure_no_active_lease(vmid),
-        |token| allocator.mark_process_exited_owned(vmid, token),
-    )
-}
-
-fn release_cleanup_lease(
-    allocator: &VsockCidAllocator,
-    vmid: Ulid,
-    proof: Option<&VMCleanupProof>,
-) -> Result<bool> {
-    if let Some(token) = proof.and_then(VMCleanupProof::lease_token) {
-        if !proof.is_some_and(VMCleanupProof::process_exit_confirmed) {
-            return Err(Report::msg(
-                "VM process exit was not confirmed for the owned vsock lease",
-            ));
-        }
-        allocator.release_owned(vmid, token).map(|()| true)
-    } else {
-        allocator.release_stopped(vmid)
-    }
-}
-
 impl AgentActor {
-    fn verify_no_active_lease(&mut self, vmid: Ulid) -> Result<()> {
-        let result = VsockCidAllocator::from_environment().ensure_no_active_lease(vmid);
-        if result
-            .as_ref()
-            .is_err_and(|error| error.downcast_ref::<ActiveVsockLease>().is_some())
-        {
-            self.vm_ids_blocked_until_delete
-                .insert(vmid, Arc::new(VMCleanupProof::new(false)));
-        }
-        result
-    }
-
     fn record_membership_change(&mut self, vmid: Ulid, added: bool) {
         self.membership_revision = self.membership_revision.saturating_add(1);
         self.status_history.push_back(MembershipChange {
@@ -174,6 +132,7 @@ impl Actor for AgentActor {
             config: args,
             vms: AHashMap::new(),
             vm_ids_blocked_until_delete: AHashMap::new(),
+            vsock_cids: VsockCidAllocator::from_environment(),
             used_vcpus: 0,
             used_memory_bytes: 0,
             membership_revision: 0,
@@ -219,8 +178,8 @@ impl Actor for AgentActor {
                 .await;
             if let Err(error) = shutdown_result {
                 warn!(?vmid, %error, "VM teardown failed; blocking ID reuse until explicit deletion");
-                let proof = Arc::clone(&self.vms[&vmid].cleanup_proof);
-                self.vm_ids_blocked_until_delete.insert(vmid, proof);
+                let cleanup = Arc::clone(&self.vms[&vmid].cleanup);
+                self.vm_ids_blocked_until_delete.insert(vmid, cleanup);
             }
             self.remove_vm(vmid);
         }
@@ -235,7 +194,7 @@ impl Message<CreateVM> for AgentActor {
 
     #[allow(
         clippy::too_many_lines,
-        reason = "keeps creation, cleanup proof and cache updates ordered"
+        reason = "keeps creation, cleanup tracking and cache updates ordered"
     )]
     async fn handle(&mut self, msg: CreateVM, ctx: &mut Context<Self, Self::Reply>) -> Self::Reply {
         let vmid = msg.vmid;
@@ -272,7 +231,7 @@ impl Message<CreateVM> for AgentActor {
             };
         }
 
-        if let Err(error) = self.verify_no_active_lease(vmid) {
+        if let Err(error) = self.vsock_cids.ensure_no_active_lease(vmid) {
             return CreateVMReply {
                 config: None,
                 actor_id: None,
@@ -281,10 +240,15 @@ impl Message<CreateVM> for AgentActor {
         }
 
         // Spawn and link at the same time.
-        let cleanup_proof = Arc::new(VMCleanupProof::new(true));
+        let cleanup = Arc::new(VMCleanupRecord::default());
         let actor_ref = VMActor::spawn_link(
             ctx.actor_ref(),
-            (vmid, Some(msg.config.clone()), Arc::clone(&cleanup_proof)),
+            (
+                vmid,
+                Some(msg.config.clone()),
+                Arc::clone(&cleanup),
+                self.vsock_cids.clone(),
+            ),
         )
         .await;
 
@@ -301,14 +265,14 @@ impl Message<CreateVM> for AgentActor {
                     .with_startup_result(|result| startup_cleanup_failed(&result))
                     .unwrap_or(false);
                 if startup_cleanup_failed
-                    || !cleanup_proof.process_exit_confirmed()
+                    || cleanup.vmm_may_be_running(&self.vsock_cids)
                     || shutdown_result.is_err()
                         && actor_ref
                             .with_startup_result(|result| result.is_ok())
                             .unwrap_or(false)
                 {
                     self.vm_ids_blocked_until_delete
-                        .insert(vmid, Arc::clone(&cleanup_proof));
+                        .insert(vmid, Arc::clone(&cleanup));
                 }
                 return CreateVMReply {
                     config: None,
@@ -329,7 +293,7 @@ impl Message<CreateVM> for AgentActor {
                     .unwrap_or_else(|| msg.config.clone()),
                 vcpus: msg.config.desired.compute.vcpus,
                 memory_bytes: msg.config.desired.compute.memory_bytes,
-                cleanup_proof: Arc::clone(&cleanup_proof),
+                cleanup: Arc::clone(&cleanup),
             },
         );
 
@@ -358,15 +322,18 @@ impl Message<MigrateVMReceive> for AgentActor {
                 error: Some("VM already exists on this agent".to_owned()),
             };
         }
-        if let Err(error) = self.verify_no_active_lease(vmid) {
+        if let Err(error) = self.vsock_cids.ensure_no_active_lease(vmid) {
             return MigrateVMReceiveReply {
                 listening_address: String::new(),
                 error: Some(error.to_string()),
             };
         }
-        let cleanup_proof = Arc::new(VMCleanupProof::new(true));
-        let actor_ref =
-            VMActor::spawn_link(ctx.actor_ref(), (vmid, None, Arc::clone(&cleanup_proof))).await;
+        let cleanup = Arc::new(VMCleanupRecord::default());
+        let actor_ref = VMActor::spawn_link(
+            ctx.actor_ref(),
+            (vmid, None, Arc::clone(&cleanup), self.vsock_cids.clone()),
+        )
+        .await;
 
         _ = actor_ref.register(vm_actor_id(vmid)).await;
         _ = actor_ref.register(VM).await;
@@ -377,7 +344,7 @@ impl Message<MigrateVMReceive> for AgentActor {
                 config: msg.config.clone(),
                 vcpus: msg.config.desired.compute.vcpus,
                 memory_bytes: msg.config.desired.compute.memory_bytes,
-                cleanup_proof: Arc::clone(&cleanup_proof),
+                cleanup: Arc::clone(&cleanup),
             },
         );
 
@@ -394,9 +361,9 @@ impl Message<MigrateVMReceive> for AgentActor {
             let failed = actor_ref
                 .wait_for_shutdown_with_result(|result| result.is_err())
                 .await;
-            if failed || !cleanup_proof.process_exit_confirmed() {
+            if failed || cleanup.vmm_may_be_running(&self.vsock_cids) {
                 self.vm_ids_blocked_until_delete
-                    .insert(vmid, Arc::clone(&cleanup_proof));
+                    .insert(vmid, Arc::clone(&cleanup));
             }
             self.remove_vm(vmid);
         }
@@ -436,12 +403,10 @@ impl Message<DeleteVM> for AgentActor {
                 })
                 .await;
             if let Err(error) = shutdown_result {
-                let proof = self.vms.get(&msg.vmid).map_or_else(
-                    || Arc::new(VMCleanupProof::new(false)),
-                    |vm| Arc::clone(&vm.cleanup_proof),
-                );
-                self.vm_ids_blocked_until_delete.insert(msg.vmid, proof);
-                self.remove_vm(msg.vmid);
+                if let Some(vm) = self.remove_vm(msg.vmid) {
+                    self.vm_ids_blocked_until_delete
+                        .insert(msg.vmid, vm.cleanup);
+                }
                 return DeleteVMReply {
                     error: Some(format!("VM teardown failed: {error}")),
                 };
@@ -451,21 +416,20 @@ impl Message<DeleteVM> for AgentActor {
             return DeleteVMReply { error: None };
         }
 
-        let proof = self.vm_ids_blocked_until_delete.get(&msg.vmid);
-        let exit_unconfirmed = proof.is_some_and(|proof| !proof.process_exit_confirmed());
-        let allocator = VsockCidAllocator::from_environment();
-        if let Some(proof) = proof.filter(|proof| proof.process_exit_confirmed()) {
-            if let Err(error) = persist_cleanup_exit(&allocator, msg.vmid, proof) {
+        let blocked = self.vm_ids_blocked_until_delete.get(&msg.vmid).cloned();
+        if let Some(cleanup) = &blocked {
+            if cleanup.vmm_may_be_running(&self.vsock_cids) {
                 return DeleteVMReply {
-                    error: Some(format!(
-                        "failed to persist confirmed VM process exit: {error}"
-                    )),
+                    error: Some("the VM's previous VMM may still be running; refusing to clean up its storage or release its vsock CID".to_owned()),
                 };
             }
-            if let Err(error) = StorageDriverTransformer::default().teardown(
-                &msg.vmid.to_string(),
-                &mut cloud_hypervisor_client::models::VmConfig::default(),
-            ) {
+            if let Err(error) = StorageDriverTransformer::default()
+                .teardown(
+                    &msg.vmid.to_string(),
+                    &mut cloud_hypervisor_client::models::VmConfig::default(),
+                )
+                .await
+            {
                 return DeleteVMReply {
                     error: Some(format!("failed to retry VM storage cleanup: {error}")),
                 };
@@ -479,11 +443,9 @@ impl Message<DeleteVM> for AgentActor {
                 };
             }
         }
-        match release_cleanup_lease(&allocator, msg.vmid, proof.map(Arc::as_ref)) {
-            Ok(had_cid_lease) if exit_unconfirmed && !had_cid_lease => DeleteVMReply {
-                error: Some("VM teardown failed and no confirmed VMM-exit record exists; refusing to unblock its ID".to_owned()),
-            },
-            Ok(_) => {
+        let lease_token = blocked.and_then(|cleanup| cleanup.lease_token());
+        match self.vsock_cids.release(msg.vmid, lease_token) {
+            Ok(()) => {
                 self.vm_ids_blocked_until_delete.remove(&msg.vmid);
                 DeleteVMReply { error: None }
             }
@@ -669,62 +631,10 @@ impl Message<GetAgentStatus> for AgentActor {
 
 #[cfg(test)]
 mod startup_cleanup_tests {
-    use super::{persist_cleanup_exit, release_cleanup_lease, startup_cleanup_failed};
+    use super::startup_cleanup_failed;
     use crate::ch_driver::actor::FailedStartupCleanup;
     use kameo::error::HookError;
     use stable_eyre::Report;
-
-    #[test]
-    fn no_vsock_blocked_retry_cannot_mark_or_delete_newly_active_lease() {
-        use crate::{ch_driver::actor::VMCleanupProof, vsock_cid::VsockCidAllocator};
-        let directory =
-            std::env::temp_dir().join(format!("odorobo-no-vsock-retry-{}", ulid::Ulid::generate()));
-        let allocator = VsockCidAllocator::new(directory.join("registry.json"));
-        let vmid = ulid::Ulid::generate();
-        let reaped_proof_with_failed_cleanup = std::sync::Arc::new(VMCleanupProof::new(true));
-        allocator.ensure_no_active_lease(vmid).unwrap();
-        let reservation = allocator.reserve_with_previous(vmid, Some(42)).unwrap();
-        drop(
-            persist_cleanup_exit(&allocator, vmid, &reaped_proof_with_failed_cleanup).unwrap_err(),
-        );
-        drop(
-            release_cleanup_lease(&allocator, vmid, Some(&reaped_proof_with_failed_cleanup))
-                .unwrap_err(),
-        );
-        drop(allocator.ensure_no_active_lease(vmid).unwrap_err());
-        allocator
-            .mark_process_exited_owned(vmid, reservation.token)
-            .unwrap();
-        persist_cleanup_exit(&allocator, vmid, &reaped_proof_with_failed_cleanup).unwrap();
-        assert!(
-            release_cleanup_lease(&allocator, vmid, Some(&reaped_proof_with_failed_cleanup))
-                .unwrap()
-        );
-        std::fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[test]
-    fn blocked_owned_retry_rechecks_generation_between_exit_mark_and_release() {
-        use crate::{ch_driver::actor::VMCleanupProof, vsock_cid::VsockCidAllocator};
-        let directory =
-            std::env::temp_dir().join(format!("odorobo-owned-retry-{}", ulid::Ulid::generate()));
-        let allocator = VsockCidAllocator::new(directory.join("registry.json"));
-        let vmid = ulid::Ulid::generate();
-        let initial = allocator.reserve_with_previous(vmid, Some(42)).unwrap();
-        let proof = VMCleanupProof::new(true);
-        proof.own_lease(initial.token);
-        persist_cleanup_exit(&allocator, vmid, &proof).unwrap();
-        let newer = allocator.reserve_with_previous(vmid, Some(42)).unwrap();
-        drop(release_cleanup_lease(&allocator, vmid, Some(&proof)).unwrap_err());
-        drop(persist_cleanup_exit(&allocator, vmid, &proof).unwrap_err());
-        drop(allocator.ensure_no_active_lease(vmid).unwrap_err());
-        allocator
-            .mark_process_exited_owned(vmid, newer.token)
-            .unwrap();
-        drop(release_cleanup_lease(&allocator, vmid, Some(&proof)).unwrap_err());
-        allocator.release_owned(vmid, newer.token).unwrap();
-        std::fs::remove_dir_all(directory).unwrap();
-    }
 
     #[test]
     fn failed_console_cleanup_preserves_quarantine_even_when_startup_failed() {

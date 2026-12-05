@@ -1,12 +1,12 @@
+use async_trait::async_trait;
 use cloud_hypervisor_client::models::VmConfig;
 use stable_eyre::{Result, eyre::eyre};
 
+#[async_trait]
 pub trait ConfigTransform: Send + Sync {
-    fn transform(&self, vmid: &str, config: &mut VmConfig) -> Result<()>;
+    async fn transform(&self, vmid: &str, config: &mut VmConfig) -> Result<()>;
 
-    /// Optional teardown method to reverse transformations if needed,
-    /// used for tearing down VMs
-    fn teardown(&self, _vmid: &str, _config: &mut VmConfig) -> Result<()> {
+    async fn teardown(&self, _vmid: &str, _config: &mut VmConfig) -> Result<()> {
         Ok(())
     }
 }
@@ -37,20 +37,21 @@ impl TransformChain {
     }
 }
 
+#[async_trait]
 impl ConfigTransform for TransformChain {
-    fn transform(&self, vmid: &str, config: &mut VmConfig) -> Result<()> {
+    async fn transform(&self, vmid: &str, config: &mut VmConfig) -> Result<()> {
         trace!("Applying transform chain with {} transforms", self.0.len());
         for t in &self.0 {
-            t.transform(vmid, config)?;
+            t.transform(vmid, config).await?;
         }
         Ok(())
     }
 
-    fn teardown(&self, vmid: &str, config: &mut VmConfig) -> Result<()> {
+    async fn teardown(&self, vmid: &str, config: &mut VmConfig) -> Result<()> {
         trace!("Teardown transform chain with {} transforms", self.0.len());
         let mut errors = Vec::new();
         for t in self.0.iter().rev() {
-            if let Err(error) = t.teardown(vmid, config) {
+            if let Err(error) = t.teardown(vmid, config).await {
                 errors.push(format!("{error:#}"));
             }
         }
@@ -85,12 +86,13 @@ mod tests {
         index: usize,
     }
 
+    #[async_trait]
     impl ConfigTransform for FailingTeardown {
-        fn transform(&self, _vmid: &str, _config: &mut VmConfig) -> Result<()> {
+        async fn transform(&self, _vmid: &str, _config: &mut VmConfig) -> Result<()> {
             Ok(())
         }
 
-        fn teardown(&self, _vmid: &str, _config: &mut VmConfig) -> Result<()> {
+        async fn teardown(&self, _vmid: &str, _config: &mut VmConfig) -> Result<()> {
             self.calls
                 .lock()
                 .map_err(|error| eyre!("{error}"))?
@@ -99,8 +101,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn teardown_continues_in_reverse_order_and_reports_all_errors() {
+    #[tokio::test]
+    async fn teardown_continues_in_reverse_order_and_reports_all_errors() {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let chain = TransformChain::new()
             .add(FailingTeardown {
@@ -111,7 +113,10 @@ mod tests {
                 calls: Arc::clone(&calls),
                 index: 1,
             });
-        let error = chain.teardown("vm", &mut VmConfig::default()).unwrap_err();
+        let error = chain
+            .teardown("vm", &mut VmConfig::default())
+            .await
+            .unwrap_err();
         assert_eq!(*calls.lock().unwrap(), [1, 0]);
         assert!(error.to_string().contains("failure 0"));
         assert!(error.to_string().contains("failure 1"));

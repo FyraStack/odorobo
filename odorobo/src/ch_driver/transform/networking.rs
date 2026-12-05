@@ -1,3 +1,4 @@
+use async_trait::async_trait;
 use cloud_hypervisor_client::models::{NetConfig, VmConfig};
 use stable_eyre::{
     Result,
@@ -33,9 +34,10 @@ const NETWORK_URI_PREFIX: &str = "net://";
 const TAP_PREFIX: &str = "vmtap";
 const MAX_IFNAME_LEN: usize = 15;
 
+#[async_trait]
 impl ConfigTransform for NetworkTransform {
     #[tracing::instrument(skip(config))]
-    fn transform(&self, vmid: &str, config: &mut VmConfig) -> Result<()> {
+    async fn transform(&self, vmid: &str, config: &mut VmConfig) -> Result<()> {
         let Some(nets) = config.net.as_mut() else {
             return Ok(());
         };
@@ -144,8 +146,8 @@ mod tests {
     use super::*;
     use cloud_hypervisor_client::models::VmConfig;
 
-    #[test]
-    fn rewrites_net_uri_into_tap_and_plain_id() {
+    #[tokio::test]
+    async fn rewrites_net_uri_into_tap_and_plain_id() {
         let mut config = VmConfig {
             net: Some(vec![NetConfig {
                 id: Some("net://devnet".to_owned()),
@@ -156,6 +158,7 @@ mod tests {
 
         NetworkTransform
             .transform("01KPB9AMVWXC2D1PF4W6E7MHWT", &mut config)
+            .await
             .unwrap();
 
         let net = &config.net.as_ref().unwrap()[0];
@@ -163,8 +166,8 @@ mod tests {
         assert_eq!(net.tap.as_deref(), Some("vmtap-mhwt-vnet"));
     }
 
-    #[test]
-    fn ignores_non_network_uri_ids() {
+    #[tokio::test]
+    async fn ignores_non_network_uri_ids() {
         let mut config = VmConfig {
             net: Some(vec![NetConfig {
                 id: Some("net1".to_owned()),
@@ -173,15 +176,18 @@ mod tests {
             ..Default::default()
         };
 
-        NetworkTransform.transform("vmid", &mut config).unwrap();
+        NetworkTransform
+            .transform("vmid", &mut config)
+            .await
+            .unwrap();
 
         let net = &config.net.as_ref().unwrap()[0];
         assert_eq!(net.id.as_deref(), Some("net1"));
         assert!(net.tap.is_none());
     }
 
-    #[test]
-    fn rejects_invalid_network_id() {
+    #[tokio::test]
+    async fn rejects_invalid_network_id() {
         let mut config = VmConfig {
             net: Some(vec![NetConfig {
                 id: Some("net://bad/id".to_owned()),
@@ -190,7 +196,10 @@ mod tests {
             ..Default::default()
         };
 
-        let err = NetworkTransform.transform("vmid", &mut config).unwrap_err();
+        let err = NetworkTransform
+            .transform("vmid", &mut config)
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("invalid network URI id"));
     }
 }

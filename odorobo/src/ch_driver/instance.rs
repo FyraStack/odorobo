@@ -3,16 +3,12 @@ use cloud_hypervisor_client::{
     apis::{DefaultApi, Error as ChClientError},
     models::{self, VmConfig, VmInfo, VmmPingResponse},
 };
-use hyper::{Request, Response, body::Bytes};
 use stable_eyre::{
     Report, Result,
     eyre::{Context, eyre},
 };
 use std::{
-    env,
-    fs::{self, File},
-    io::BufWriter,
-    os::unix::fs::OpenOptionsExt,
+    env, fs,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -28,16 +24,15 @@ use crate::ch_driver::{
     transform::{ConfigTransform, TransformChain},
 };
 
-use super::{actor::FailedStartupCleanup, api::call_request};
+use super::actor::FailedStartupCleanup;
 
-pub const CONFIG_FILE_NAME: &str = "config.json";
 const SOCKET_FILE_NAME: &str = "ch.sock";
 const CONSOLE_SOCKET_FILE_NAME: &str = "console.sock";
 const VSOCK_SOCKET_FILE_NAME: &str = "vsock.sock";
 const API_SOCKET_ATTEMPTS: u32 = 31;
 const API_SOCKET_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+const VM_CREATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 pub const VMS_DIR_NAME: &str = "vms";
-pub type ConsoleStream = std::fs::File;
 
 const DEFAULT_RUNTIME_ROOT_DIR: &str = "/run/odorobo";
 const RUNTIME_ROOT_ENV_VAR: &str = "ODOROBO_RUNTIME_DIR";
@@ -125,20 +120,6 @@ impl VMInstance {
         self.child_process.take()
     }
 
-    /// Get a VM instance by its ID through the filesystem database
-    ///
-    /// Not reliable as of 0.2
-    #[deprecated(since = "0.2.0")]
-    pub fn get(vmid: &str) -> Option<Self> {
-        #[expect(
-            deprecated,
-            reason = "deprecated filesystem getter is implemented in terms of the deprecated filesystem listing"
-        )]
-        let instances = Self::list().ok()?;
-
-        instances.into_iter().find(|i| i.id == vmid)
-    }
-
     pub async fn boot(&self) -> Result<()> {
         // boot hooks
 
@@ -164,53 +145,6 @@ impl VMInstance {
         self.hook_manager
             .after_boot(self.vm_id(), &vm_info_postboot)
             .await?;
-
-        Ok(())
-    }
-
-    pub async fn pause(&self) -> Result<()> {
-        self.conn()
-            .pause_vm()
-            .await
-            .map_err(ChApiError::from)
-            .wrap_err(eyre!("Failed to pause VM {}", self.vm_id()))
-    }
-
-    pub async fn resume(&self) -> Result<()> {
-        self.conn()
-            .resume_vm()
-            .await
-            .map_err(ChApiError::from)
-            .wrap_err(eyre!("Failed to resume VM {}", self.vm_id()))
-    }
-
-    /// Initiates a migration from this VM to the specified destination URI.
-    ///
-    /// Options:
-    /// - `dest`: the destination URI to migrate to, in the format expected by CH (e.g. "tcp:<`IP_ADDRESS>:12345`")
-    /// - `local`: if true, indicates that the migration is local (e.g. within the same host, for renaming a VM). This is passed to CH and may affect how the migration is performed.
-    #[tracing::instrument]
-    pub async fn send_migration(&mut self, dest: &str, local: bool) -> Result<()> {
-        let conn = self.conn();
-        trace!(destination = dest, "Sending migration command to VM");
-
-        let send_migration_data = models::SendMigrationData {
-            destination_url: dest.to_owned(),
-            local: Some(local),
-            ..Default::default()
-        };
-
-        conn.vm_send_migration_put(send_migration_data)
-            .await
-            .map_err(ChApiError::from)
-            .wrap_err(eyre!(
-                "Failed to send migration command for {}",
-                self.vm_id()
-            ))?;
-
-        // if migration is successful, we can assume the VM is effectively "gone" from this host, so we can clean up runtime state.
-        self.purge_instance_data()
-            .wrap_err("Failed to purge instance data after migration")?;
 
         Ok(())
     }
@@ -289,10 +223,6 @@ impl VMInstance {
         Self::runtime_dir_for(&self.id)
     }
 
-    pub fn config_path(&self) -> PathBuf {
-        self.runtime_dir().join(CONFIG_FILE_NAME)
-    }
-
     pub fn configured_runtime_root() -> PathBuf {
         env::var_os(RUNTIME_ROOT_ENV_VAR)
             .map_or_else(|| PathBuf::from(DEFAULT_RUNTIME_ROOT_DIR), PathBuf::from)
@@ -306,25 +236,6 @@ impl VMInstance {
         &self.id
     }
 
-    /// Returns the configured PTY/file path for this VM's serial console.
-    #[tracing::instrument]
-    pub async fn console_path(&self) -> Result<PathBuf> {
-        trace!("Getting console file path from CH API");
-        let serial = self
-            .info()
-            .await?
-            .config
-            .serial
-            .ok_or_else(|| eyre!("No serial console configured for {}", self.vm_id()))?;
-        let path = serial.file.ok_or_else(|| {
-            eyre!(
-                "Serial console is not configured as a file for {}",
-                self.vm_id()
-            )
-        })?;
-        Ok(PathBuf::from(path))
-    }
-
     /// Returns the configured UNIX socket path for this VM's serial console.
     pub fn console_socket_path(&self) -> PathBuf {
         self.runtime_dir().join(CONSOLE_SOCKET_FILE_NAME)
@@ -336,25 +247,6 @@ impl VMInstance {
 
     pub async fn claim_runtime_dir(id: &str) -> Result<()> {
         claim_runtime_dir_at(&Self::runtime_dir_for(id)).await
-    }
-
-    /// Opens the PTY console device for this VM and returns a connected stream.
-    #[tracing::instrument]
-    pub async fn open_console(&self) -> Result<ConsoleStream> {
-        let pty_path = self.console_path().await?;
-        trace!(pty_path = ?pty_path, "Opening console PTY device");
-        fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_NONBLOCK)
-            .open(&pty_path)
-            .wrap_err_with(|| {
-                eyre!(
-                    "Failed to open console PTY for {} at {}",
-                    self.vm_id(),
-                    pty_path.display()
-                )
-            })
     }
 
     pub fn ch_socket_path(&self) -> &Path {
@@ -383,25 +275,6 @@ impl VMInstance {
             .await
             .map_err(ChApiError::from)
             .wrap_err(eyre!("Failed to shutdown VM {}", self.vm_id()))
-    }
-
-    pub async fn acpi_power_button(&self) -> Result<()> {
-        self.conn()
-            .power_button_vm()
-            .await
-            .map_err(ChApiError::from)
-            .wrap_err(eyre!(
-                "Failed to send ACPI power button event to VM {}",
-                self.vm_id()
-            ))
-    }
-
-    pub async fn ping(&self) -> Result<VmmPingResponse> {
-        self.conn()
-            .vmm_ping_get()
-            .await
-            .map_err(ChApiError::from)
-            .wrap_err(eyre!("Failed to ping VM {}", self.vm_id()))
     }
 
     /// Spawn a Cloud Hypervisor process and optionally create/boot its VM.
@@ -443,13 +316,7 @@ impl VMInstance {
         }
         if let Some(vm_config) = vm_config {
             info!(boot, ?vm_config, "Creating VM config");
-            let create_result = tokio::time::timeout(
-                std::time::Duration::from_secs(60),
-                instance.create_config(vm_config, boot),
-            )
-            .await
-            .unwrap_or_else(|_| Err(eyre!("VM creation timed out")));
-            if let Err(error) = create_result {
+            if let Err(error) = instance.create_config(vm_config, boot).await {
                 return Err(startup_failure_error(
                     error,
                     instance.cleanup_failed_start().await,
@@ -565,7 +432,7 @@ impl VMInstance {
     pub async fn cleanup_after_stop(&mut self) -> Result<()> {
         let vm_config = self.vm_config.clone().unwrap_or_default();
         let hook_result = self.hook_manager.after_stop(self.vm_id(), &vm_config).await;
-        let purge_result = self.purge_instance_data();
+        let purge_result = self.purge_instance_data().await;
         match (hook_result, purge_result) {
             (Err(hook_error), Err(purge_error)) => Err(hook_error.wrap_err(format!(
                 "also failed to purge instance data: {purge_error:#}"
@@ -577,33 +444,18 @@ impl VMInstance {
     /// Purge the runtime data for this VM instance.
     ///
     /// This removes the runtime directory and all its contents if it exists.
-    pub fn purge_instance_data(&mut self) -> Result<()> {
-        self.purge_instance_data_at(&self.runtime_dir())
+    pub async fn purge_instance_data(&mut self) -> Result<()> {
+        self.purge_instance_data_at(&self.runtime_dir()).await
     }
 
-    fn purge_instance_data_at(&mut self, runtime_dir: &Path) -> Result<()> {
+    async fn purge_instance_data_at(&mut self, runtime_dir: &Path) -> Result<()> {
         let mut vm_config = self.vm_config.clone().unwrap_or_default();
-        self.transformer.teardown(self.vm_id(), &mut vm_config)?;
+        self.transformer
+            .teardown(self.vm_id(), &mut vm_config)
+            .await?;
         remove_runtime_directory(runtime_dir, self.vm_id())?;
         self.vm_config = None;
         Ok(())
-    }
-
-    /// Load desired VM config from disk.
-    pub fn load_config(&self) -> Result<models::VmConfig> {
-        serde_json::from_reader(
-            File::open(self.config_path())
-                .wrap_err(eyre!("Failed to read config file for {}", self.vm_id()))?,
-        )
-        .wrap_err(eyre!("Failed to parse config JSON for {}", self.vm_id()))
-    }
-
-    /// Save desired VM config to disk.
-    pub fn save_config(&self, config: &models::VmConfig) -> Result<()> {
-        let file = File::create(self.config_path())
-            .wrap_err(eyre!("Failed to open config file for {}", self.vm_id()))?;
-        serde_json::to_writer_pretty(BufWriter::new(file), config)
-            .wrap_err(eyre!("Failed to write config file for {}", self.vm_id()))
     }
 
     /// Create and boot a VM with the given config.
@@ -618,13 +470,27 @@ impl VMInstance {
         let mut transformed_config = config;
         let transform_result = self
             .transformer
-            .transform(self.vm_id(), &mut transformed_config);
+            .transform(self.vm_id(), &mut transformed_config)
+            .await;
         self.vm_config = Some(transformed_config.clone());
         transform_result.wrap_err(eyre!(
             "Failed to apply config transforms for VM {}",
             self.vm_id()
         ))?;
 
+        tokio::time::timeout(
+            VM_CREATE_TIMEOUT,
+            self.create_and_boot(transformed_config, boot),
+        )
+        .await
+        .unwrap_or_else(|_| Err(eyre!("VM creation timed out")))
+    }
+
+    async fn create_and_boot(
+        &self,
+        transformed_config: models::VmConfig,
+        boot: bool,
+    ) -> Result<()> {
         trace!(vm_id = self.vm_id(), "Creating VM via CH API");
         self.conn()
             .create_vm(transformed_config)
@@ -646,7 +512,7 @@ impl VMInstance {
     /// allowing for live migration of the VM.
     pub async fn prep_config(&mut self, mut config: models::VmConfig) -> Result<()> {
         info!(vm_id = self.vm_id(), "Preparing VM config for migration");
-        let transform_result = self.transformer.transform(self.vm_id(), &mut config);
+        let transform_result = self.transformer.transform(self.vm_id(), &mut config).await;
         self.vm_config = Some(config.clone());
         transform_result.wrap_err(eyre!(
             "Failed to apply config transforms for VM {}",
@@ -656,52 +522,6 @@ impl VMInstance {
         self.hook_manager.before_boot(self.vm_id(), &config).await?;
 
         Ok(())
-    }
-
-    pub async fn delete_config(&self) -> Result<()> {
-        let conn = self.conn();
-        trace!(vm_id = self.vm_id(), "Deleting VM via CH API");
-        conn.delete_vm()
-            .await
-            .map_err(ChApiError::from)
-            .wrap_err(eyre!("Failed to delete VM {}", self.vm_id()))?;
-        match fs::remove_file(self.config_path()) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => {
-                Err(error).wrap_err(eyre!("Failed to remove config file for {}", self.vm_id()))
-            }
-        }
-    }
-
-    /// Proxy a raw HTTP request to the CH API socket.
-    pub async fn call_request(&self, request: Request<Bytes>) -> Result<Response<Bytes>> {
-        call_request(self.ch_socket_path(), request)
-            .await
-            .wrap_err(eyre!("Failed to proxy CH API request for {}", self.vm_id()))
-    }
-
-    /// List running VM instances.
-    ///
-    /// Scans runtime root for directories with valid sockets.
-    #[deprecated(since = "0.2.0")]
-    pub fn list() -> Result<Vec<Self>> {
-        let root = Self::runtime_root();
-        fs::create_dir_all(&root)?;
-        Ok(fs::read_dir(root)?
-            .filter_map(|entry| {
-                entry.ok().and_then(|entry| {
-                    if !entry.file_type().ok()?.is_dir() {
-                        return None;
-                    }
-
-                    let id = entry.file_name().to_string_lossy().to_string();
-                    let ch_socket_path = Self::runtime_dir_for(&id).join(SOCKET_FILE_NAME);
-
-                    Some(Self::new(&id, ch_socket_path, None, None))
-                })
-            })
-            .collect())
     }
 }
 
@@ -791,12 +611,13 @@ mod tests {
 
     struct RecordTeardown(Arc<AtomicBool>);
 
+    #[async_trait::async_trait]
     impl ConfigTransform for RecordTeardown {
-        fn transform(&self, _vmid: &str, _config: &mut VmConfig) -> stable_eyre::Result<()> {
+        async fn transform(&self, _vmid: &str, _config: &mut VmConfig) -> stable_eyre::Result<()> {
             Ok(())
         }
 
-        fn teardown(&self, _vmid: &str, _config: &mut VmConfig) -> stable_eyre::Result<()> {
+        async fn teardown(&self, _vmid: &str, _config: &mut VmConfig) -> stable_eyre::Result<()> {
             self.0.store(true, Ordering::SeqCst);
             Ok(())
         }
@@ -804,12 +625,13 @@ mod tests {
 
     struct FailTeardownOnce(Arc<AtomicBool>);
 
+    #[async_trait::async_trait]
     impl ConfigTransform for FailTeardownOnce {
-        fn transform(&self, _vmid: &str, _config: &mut VmConfig) -> stable_eyre::Result<()> {
+        async fn transform(&self, _vmid: &str, _config: &mut VmConfig) -> stable_eyre::Result<()> {
             Ok(())
         }
 
-        fn teardown(&self, _vmid: &str, config: &mut VmConfig) -> stable_eyre::Result<()> {
+        async fn teardown(&self, _vmid: &str, config: &mut VmConfig) -> stable_eyre::Result<()> {
             if self.0.swap(false, Ordering::SeqCst) {
                 config.disks = None;
                 return Err(stable_eyre::eyre::eyre!(
@@ -824,8 +646,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn startup_and_runtime_cleanup_failure_preserves_error_marker_and_config() {
+    #[tokio::test]
+    async fn startup_and_runtime_cleanup_failure_preserves_error_marker_and_config() {
         let runtime_path =
             std::env::temp_dir().join(format!("odorobo-cleanup-failure-{}", Ulid::generate()));
         std::fs::write(&runtime_path, "cloud-init credentials").unwrap();
@@ -836,7 +658,7 @@ mod tests {
             None,
         );
         instance.vm_config = Some(VmConfig::default());
-        let cleanup_result = instance.purge_instance_data_at(&runtime_path);
+        let cleanup_result = instance.purge_instance_data_at(&runtime_path).await;
         let error = startup_failure_error(
             stable_eyre::eyre::eyre!("VM creation timed out"),
             cleanup_result,
@@ -850,16 +672,19 @@ mod tests {
         assert!(runtime_path.exists());
 
         std::fs::remove_file(&runtime_path).unwrap();
-        instance.purge_instance_data_at(&runtime_path).unwrap();
+        instance
+            .purge_instance_data_at(&runtime_path)
+            .await
+            .unwrap();
         assert!(instance.vm_config.is_none());
     }
 
-    #[test]
-    fn transform_cleanup_failure_retains_runtime_files_and_config_for_retry() {
+    #[tokio::test]
+    async fn transform_cleanup_failure_retains_runtime_files_and_config_for_retry() {
         let runtime_dir =
             std::env::temp_dir().join(format!("odorobo-teardown-retry-{}", Ulid::generate()));
         std::fs::create_dir_all(&runtime_dir).unwrap();
-        let config_path = runtime_dir.join(super::CONFIG_FILE_NAME);
+        let config_path = runtime_dir.join("config.json");
         std::fs::write(&config_path, "retained cleanup metadata").unwrap();
         let transformer =
             TransformChain::new().add(FailTeardownOnce(Arc::new(AtomicBool::new(true))));
@@ -878,14 +703,14 @@ mod tests {
         });
         let error = startup_failure_error(
             stable_eyre::eyre::eyre!("failed to create VM"),
-            instance.purge_instance_data_at(&runtime_dir),
+            instance.purge_instance_data_at(&runtime_dir).await,
         );
         assert!(error.downcast_ref::<FailedStartupCleanup>().is_some());
         assert!(format!("{error:#}").contains("injected transform cleanup failure"));
         assert!(instance.vm_config.as_ref().unwrap().disks.is_some());
         assert!(config_path.exists());
 
-        instance.purge_instance_data_at(&runtime_dir).unwrap();
+        instance.purge_instance_data_at(&runtime_dir).await.unwrap();
         assert!(instance.vm_config.is_none());
         assert!(!runtime_dir.exists());
     }
