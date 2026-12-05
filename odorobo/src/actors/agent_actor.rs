@@ -189,7 +189,7 @@ impl Message<CreateVM> for AgentActor {
             };
         }
 
-        // Spawn and link at the same time.
+        // spawn and link at the same time
         let actor_ref =
             VMActor::spawn_link(ctx.actor_ref(), (vmid, Some(msg.config.clone()))).await;
 

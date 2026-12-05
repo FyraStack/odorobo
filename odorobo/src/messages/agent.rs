@@ -9,17 +9,16 @@ use crate::types::ObjectMetadata;
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy)]
 pub struct GetAgentStatus {
-    /// Membership revision already applied by the caller.
     pub since_revision: u64,
-    /// Requests the initial full snapshot. Later requests can use revision zero
-    /// without forcing a full snapshot when the agent has not changed.
+    // separate from since_revision so a later request at revision 0 doesn't
+    // force a full snapshot when nothing changed
     pub initial: bool,
 }
 
 #[derive(Serialize, Deserialize, Reply, Debug, Clone)]
 pub struct AgentStatus {
     pub hostname: String,
-    /// Total number of vCPUs before over-provisionment.
+    // before overprovisioning
     pub vcpus: u32,
     pub ram: ByteSize,
     pub used_vcpus: u32,

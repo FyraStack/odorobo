@@ -1,19 +1,6 @@
-//! The scheduler actor and its in-memory cluster view.
-//!
-//! `SchedulerActor` makes placement decisions from periodically refreshed agent
-//! status rather than issuing network requests while scoring. Its state is
-//! eventually consistent and is not a durable source of truth:
-//!
-//! - [`SchedulerActor::vm_manifests`] records VM intent.
-//! - [`SchedulerActor::vm_placements`] records desired and observed placements.
-//!   A VM can have more than one entry while it is migrating.
-//! - [`SchedulerActor::vm_data_cache`] tracks discovered VM actors. A `None`
-//!   actor reference is a deliberate unresolved-placement placeholder.
-//! - [`SchedulerActor::agent_vm_index`] is an observation index, not placement
-//!   authority.
-//!
-//! Implementation is split by responsibility into cache reconciliation,
-//! discovery/polling, scheduling policy, and actor message handlers.
+// the scheduler only scores against cached agent status, so it never does
+// network calls while picking an agent. none of this state is durable, it's
+// all rebuilt from discovery
 
 mod cache;
 mod discovery;
@@ -36,39 +23,33 @@ use crate::manifest::VmManifest;
 use crate::messages::agent::{AgentStatus, AgentStatusUpdate};
 use crate::messages::vm::GetVMInfoReply;
 
-/// Internal discovery event that starts VM polling for a newly found actor.
 #[derive(Debug)]
 struct VmActorDiscovered {
     actor_ref: RemoteActorRef<VMActor>,
 }
 
-/// Internal discovery event that starts status polling for a newly found agent.
 #[derive(Debug)]
 struct AgentActorDiscovered {
     actor_ref: RemoteActorRef<AgentActor>,
 }
 
-/// The cache domain that owns cleanup for a linked remote actor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CachedActorKind {
     Agent,
     Vm,
 }
 
-/// A VM's initial identity and configuration snapshot from its updater task.
 #[derive(Debug)]
 struct VmUpdated {
     actor_ref: RemoteActorRef<VMActor>,
     data: GetVMInfoReply,
 }
 
-/// Notification that a VM updater exceeded its reachability-failure budget.
 #[derive(Debug)]
 struct VmUpdaterStopped {
     actor_id: ActorId,
 }
 
-/// A revisioned agent-status update forwarded by its updater task.
 #[derive(Debug)]
 struct AgentUpdated {
     actor_id: ActorId,
@@ -76,20 +57,16 @@ struct AgentUpdated {
     update: AgentStatusUpdate,
 }
 
-/// Notification that an agent updater exceeded its reachability-failure budget.
 #[derive(Debug)]
 struct AgentUpdaterStopped {
     actor_id: ActorId,
 }
 
-/// Periodic maintenance trigger for expiring unresolved VM placements.
 #[derive(Debug)]
 struct ReconcileVmPlacements;
 
-/// The latest scheduler-approved status snapshot for an agent.
-///
-/// The first accepted update must be a full snapshot. Later updates are
-/// revision-ordered; stale or duplicate revisions are ignored.
+// the first update we accept has to be a full snapshot. after that we only
+// take newer revisions and drop stale or duplicate ones
 #[derive(Debug, Clone)]
 pub struct CachedAgentActor {
     pub actor_ref: RemoteActorRef<AgentActor>,
@@ -97,67 +74,49 @@ pub struct CachedAgentActor {
     pub status_revision: u64,
 }
 
-/// Scheduler-side lifecycle for a VM placement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VmLifecycle {
-    /// Resources are reserved after create dispatch but before the destination
-    /// agent has reported the VM. This does not prove the VM process exists.
+    // we sent the create and reserved resources, but the agent hasn't reported
+    // the VM yet, so the process might not even exist
     Pending,
-    /// The destination agent has reported the VM in its status.
     Running,
 }
 
-/// A desired or observed placement of a VM on an agent.
-///
-/// Multiple entries for one VM are valid during migration. `last_confirmed_at`
-/// is updated only from agent status; `created_at` is used to expire unresolved
-/// pending placeholders.
+// a VM can have more than one of these while it's migrating
 #[derive(Debug, Clone)]
 pub struct VmPlacement {
     pub agent_id: ActorId,
     pub lifecycle: VmLifecycle,
+    // only used to expire pending placements that never got confirmed
     pub created_at: Instant,
+    // only ever set from agent status
     pub last_confirmed_at: Option<Instant>,
 }
 
-/// A discovered VM actor associated with one concurrent placement.
-///
-/// `actor_ref: None` intentionally represents a placement reserved before its
-/// VM actor is discovered.
 #[derive(Debug, Clone)]
 pub struct CachedVMActor {
+    // None means we reserved the placement but haven't discovered the actor yet
     pub actor_ref: Option<RemoteActorRef<VMActor>>,
 }
 
-/// An eventually consistent, in-memory VM scheduler.
-///
-/// Public caches are exposed for inspection, but correlated maps must be
-/// updated together through the actor's message handlers to preserve placement
-/// and pending-resource accounting invariants.
+// the caches are pub so you can look at them, but go through the message
+// handlers to change them. a lot of these maps have to be updated together or
+// the pending resource accounting drifts
 #[derive(RemoteActor)]
 pub struct SchedulerActor {
-    /// Latest status snapshot for each known agent, used for scheduling decisions.
     pub agent_data_cache: AHashMap<ActorId, CachedAgentActor>,
-    /// Polling tasks that refresh corresponding agent cache entries.
     pub agent_keepalive_tasks: AHashMap<ActorId, JoinHandle<()>>,
-    /// Maps discovered VM actor IDs to canonical VM IDs.
     pub vm_actorid_ulid_map: AHashMap<ActorId, Ulid>,
-    /// Canonical VM intent retained while a VM is reconciled or migrated.
     pub vm_manifests: AHashMap<Ulid, VmManifest>,
-    /// Desired and observed VM placements; multiple entries allow migration.
     pub vm_placements: AHashMap<Ulid, Vec<VmPlacement>>,
-    /// VM actor references. `None` marks a placement awaiting discovery.
     pub vm_data_cache: AHashMap<Ulid, Vec<CachedVMActor>>,
-    /// Polling tasks that refresh corresponding VM actor cache entries.
     pub vm_keepalive_tasks: AHashMap<ActorId, JoinHandle<()>>,
-    /// Lazily computed resources reserved by `Pending` placements, keyed by agent.
-    /// Invalidated whenever status or placement state that affects capacity changes.
+    // computed lazily and thrown out whenever status or placements change capacity
     pending_resources_cache: Option<AHashMap<ActorId, (u32, u64)>>,
-    /// Status-derived VM membership index used to evaluate VM affinity efficiently.
-    /// This is an optimization and must never override `vm_placements` intent.
+    // built from agent status just to make affinity checks fast.
+    // vm_placements is still the real answer if they disagree
     agent_vm_index: AHashMap<ActorId, AHashSet<Ulid>>,
-    /// Classifies linked actors so link-death cleanup affects the owning cache only.
+    // lets link-death cleanup only touch the cache that owns the actor
     actor_kinds: AHashMap<ActorId, CachedActorKind>,
-    /// Background discovery and reconciliation task.
     pub cache_actor_finder: Option<JoinHandle<()>>,
 }

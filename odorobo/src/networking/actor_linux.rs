@@ -238,22 +238,13 @@ impl NetworkAgentActor {
         })
     }
 
-    /// Ensures the host-only NAT masquerade rule exists for the configured
-    /// upstream interface.
-    ///
-    /// This is intentionally IPv4-only for now.
-    ///
-    /// The current host-only networking model is built around IPv4 guest
-    /// addressing and an IPv4 bridge gateway:
-    /// - guest subnet config uses `Ipv4Net`
-    /// - bridge gateway config uses `Ipv4Addr`
-    /// - bridge address assignment is currently IPv4-only
-    ///
-    /// Although nftables can match by interface in `inet` tables, switching
-    /// this masquerade rule to dual-stack would implicitly opt us into IPv6
-    /// NAT/NAT66 policy as well. That is a larger design decision than this
-    /// hook should make on its own. Until odorobo has an intentional IPv6
-    /// guest-networking story, we keep host-only NAT scoped to IPv4.
+    /* IPv4 only for now. the subnet, gateway, and bridge address config are all
+     * IPv4 anyway
+     *
+     * making this rule dual-stack in an inet table would quietly mean we're
+     * doing NAT66 too, and we haven't decided how IPv6 guest networking should
+     * work yet
+     */
     fn ensure_nat_rules(_bridge: &str, _subnet: &str, upstream_iface: &str) -> Result<(), Report> {
         const TABLE_NAME: &str = "odorobo";
         const CHAIN_NAME: &str = "guest_nat";

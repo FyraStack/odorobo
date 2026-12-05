@@ -1,86 +1,47 @@
-# Odorobo VM manifest contract
+# Odorobo VM manifest
 
-The Odorobo VM manifest is the provider-neutral description of VM intent. It is
-not a Cloud Hypervisor `VmConfig`; the Cloud Hypervisor driver owns conversion,
-node-local paths, and runtime details. The current contract is version `1` and
-is represented by `odorobo::manifest::VmManifest`.
+The manifest describes the VM the control plane wants, without any Cloud Hypervisor details. The Cloud Hypervisor driver turns it into a `VmConfig` and handles node-local paths and runtime state itself. The current version is `1`, defined as `odorobo::manifest::VmManifest`.
 
-## Existing field inventory
+## Relationship to the old types
 
-The legacy `VirtualMachine` model in `odorobo/src/types.rs` currently combines
-intent and runtime data: `VMData` contains identity, name, vCPU limits, memory,
-an image, volumes, and network IDs, while `VirtualMachine` adds node, status,
-metadata, and affinity. The manifest separates those concerns so the control
-plane can provide stable intent without depending on the legacy shape.
+`VirtualMachine` and `VMData` in `odorobo/src/types.rs` mix desired config (name, vCPUs, memory, image, volumes, networks) with runtime data (node, status). The manifest splits those apart so the control plane doesn't have to depend on the old shape.
 
-The current Cloud Hypervisor conversion in `odorobo/src/ch_driver/actor.rs`
-consumes vCPUs, maximum vCPUs, memory, and the image as a disk. Firmware and
-serial/platform defaults are currently driver-owned. Network, volume-to-disk,
-cloud-init, and vsock conversion remain provider integration work; their
-manifest fields are defined here so those later conversions have a stable
-contract and explicit ownership boundary.
+Conversion lives in `odorobo/src/ch_driver/manifest.rs`. It currently handles compute, URI-backed storage, networks, boot firmware/kernel/cmdline, and vsock. Volume ID storage and cloud-init are rejected with an error until they're implemented.
 
-## State ownership
+## `desired` and `observed`
 
-`desired` is supplied by the control plane and is the source of truth for what
-Odorobo should provision. It contains:
+`desired` comes from the control plane and is what Odorobo provisions:
 
-- `metadata`: stable name, labels, and annotations.
-- `compute`: boot vCPUs, optional scaling ceiling, and memory in bytes.
-- `storage`: ordered storage attachments. An attachment references either a storage URI or a
-  provisioned volume ID. The array order is the attachment order and preferred disk boot
-  order: the first attachment is the preferred boot disk, followed by later attachments.
-  Cloud Hypervisor has no per-disk boot index, so providers must preserve this order when
-  translating the manifest. The control plane owns attachment identity and ordering; the
-  provider driver/storage transform resolves the URI or volume ID to a node-local device path.
-- `networks`: stable network IDs and optional guest MAC addresses. The control plane owns
-  the attachment identity and requested MAC; the provider networking transform resolves
-  the network to a host interface or tap device.
-- `placement`: scheduling hints, including an optional node, required node labels,
-  and affinity rules. Affinity rules support required or weighted-preferred
-  VM/agent matching; `inverse` selects anti-affinity, with OR-ed
-  label/annotation requirements.
-- `boot`: whether to start after provisioning and optional firmware/kernel/
-  command-line intent.
-- `cloud_init`: paired NoCloud user-data and meta-data.
-- `vsock`: guest CID and the desired host-side socket location.
+- `metadata`: name, labels, and annotations.
+- `compute`: boot vCPUs, an optional `max_vcpus`, and memory in bytes.
+- `storage`: ordered attachments, each pointing at either a storage URI or a volume ID. The first attachment is the boot disk. Cloud Hypervisor has no per-disk boot index and boots from the first bootable disk in its array, so drivers have to keep this order. The storage transform resolves each URI to a device path on the node.
+- `networks`: network IDs and optional guest MAC addresses. The networking transform resolves each network to a TAP device.
+- `placement`: an optional node, required node labels, and affinity rules. Rules can be required or weighted-preferred and match VMs or agents. `inverse` turns a rule into anti-affinity.
+- `boot`: whether to start after provisioning, plus optional firmware, kernel, and command line.
+- `cloud_init`: NoCloud user-data and meta-data, always as a pair.
+- `vsock`: guest CID and the host-side socket path.
 
-`observed` is reported by Odorobo and is never used as desired input. It records
-status, the node currently running the VM, the provider's runtime state, and an
-error message when applicable. Cloud Hypervisor configuration and generated
-paths are observed/driver-owned implementation details, not manifest fields.
+`observed` is reported by Odorobo: status, the node currently running the VM, the provider's raw state, and an error message if there is one. It's never read back as input. Generated Cloud Hypervisor config and paths aren't part of the manifest at all.
 
-Providers may reject a valid manifest field when they cannot implement it, but
-must report that explicitly. They must not silently discard storage, network,
-boot, cloud-init, or vsock intent.
+A driver that can't implement a field has to reject the manifest with an error saying so. It can't drop storage, network, boot, cloud-init, or vsock settings silently.
 
-## Validation and evolution
+## Validation
 
-A manifest must use a supported `api_version`, have a non-empty metadata name,
-non-zero vCPUs and memory, and satisfy these relationships:
+A manifest is rejected unless:
 
-- `max_vcpus` must be at least `vcpus`.
-- Every storage attachment must have a non-empty ID and exactly one usable source (URI or volume reference).
-  Storage order must be preserved when attachments are translated to the provider.
-- Affinity requirements within a rule are OR-ed; rules are combined according to
-  their strictness, and `inverse` negates a rule's result. `lt` and `gt` comparisons require exactly one
-  finite numeric value.
-- Every network must have a non-empty, non-whitespace ID.
-- Cloud-init must provide non-empty configuration with user-data and meta-data
-  supplied together.
-- A vsock guest CID must be non-zero and its socket must be an absolute path.
+- `api_version` is supported, the name is non-empty, and vCPUs and memory are non-zero.
+- `max_vcpus` is at least `vcpus`.
+- Every storage attachment has a non-empty ID and exactly one source (URI or volume ID).
+- Every network ID is non-empty and not just whitespace.
+- `lt` and `gt` affinity requirements have exactly one finite numeric value. Requirements within a rule are OR-ed, rules are combined by strictness, and `inverse` negates a rule.
+- Cloud-init config is non-empty and has both user-data and meta-data.
+- The vsock guest CID is non-zero and the socket path is absolute.
 
-Invalid field combinations are rejected during deserialization, as are unknown
-fields, rather than silently interpreted. New fields should be added in a future manifest version when they
-change semantics; unreleased formats do not require Proxmox compatibility
-layers. Providers may reject a valid manifest field they cannot implement, with
-a clear unsupported-field error, rather than dropping it. This contract is
-therefore intentionally forward-evolving, not a compatibility layer for
-Proxmox or unreleased Odorobo formats.
+Unknown fields are rejected during deserialization too. If a new field changes semantics, it goes in a new manifest version. There's no compatibility layer for Proxmox or older unreleased Odorobo formats.
 
 ## Examples
 
-Representative JSON fixtures are in [`fixtures/manifest`](fixtures/manifest):
+JSON fixtures live in [`fixtures/manifest`](fixtures/manifest):
 
 - [`minimal.json`](fixtures/manifest/minimal.json)
 - [`storage-backed.json`](fixtures/manifest/storage-backed.json)
@@ -88,8 +49,7 @@ Representative JSON fixtures are in [`fixtures/manifest`](fixtures/manifest):
 - [`cloud-init.json`](fixtures/manifest/cloud-init.json)
 - [`vsock.json`](fixtures/manifest/vsock.json)
 
-For example, storage attachments are listed in preferred disk boot order. Here `root` is
-presented before `data`:
+Storage in boot order, with `root` booting before `data`:
 
 ```json
 "storage": [
@@ -98,7 +58,7 @@ presented before `data`:
 ]
 ```
 
-For example:
+A full manifest with vsock:
 
 ```json
 {
