@@ -108,7 +108,7 @@ impl Actor for AgentActor {
             NetworkAgentActor::spawn_link(&actor_ref, args.network.clone()).await;
         network_actor.register(NETWORK).await?;
 
-        let sys = System::new_all();
+        let sys = System::new_all()?;
 
         Ok(Self {
             vcpus: u32::try_from(sys.cpus().len()).unwrap_or(u32::MAX),
