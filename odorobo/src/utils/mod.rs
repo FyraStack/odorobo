@@ -5,12 +5,15 @@ use aide::OperationIo;
 use api_error::ApiError;
 use kameo::prelude::*;
 use libp2p::futures::StreamExt;
-use libp2p::swarm::{NetworkBehaviour, SwarmEvent};
+use libp2p::swarm::SwarmEvent;
 use libp2p::{PeerId, mdns, noise, tcp, yamux};
+use sentry::integrations::tracing::{BreadcrumbLayer, ErrorLayer, SpanLayer};
 use stable_eyre::{Report, Result};
 use thiserror::Error;
+use tracing::Level;
 use tracing::level_filters::LevelFilter;
 use tracing::{debug, error, info, trace, warn};
+use tracing_subscriber::filter::filter_fn;
 use tracing_subscriber::{EnvFilter, Layer, layer::SubscriberExt, util::SubscriberInitExt};
 
 /// Application error returned by request handlers.
@@ -116,7 +119,11 @@ pub fn init(debug_target: Option<&str>) -> Result<()> {
         .with_ansi(true);
 
     tracing_subscriber::registry()
-        .with(sentry::integrations::tracing::layer())
+        .with(SpanLayer::new().with_filter(LevelFilter::INFO))
+        .with(BreadcrumbLayer::new().with_filter(filter_fn(|metadata| {
+            matches!(*metadata.level(), Level::WARN | Level::INFO)
+        })))
+        .with(ErrorLayer::new().with_filter(LevelFilter::ERROR))
         .with(fmt.with_filter(env_filter(debug_target)))
         .init();
 
@@ -131,11 +138,24 @@ pub fn init_default() -> Result<()> {
     init(None)
 }
 
-#[derive(NetworkBehaviour)]
-pub struct ProductionBehaviour {
-    kameo: remote::Behaviour,
-    mdns: mdns::tokio::Behaviour,
+// libp2p-swarm-derive calls `unreachable(x: Infallible)` for mdns's handler events, which rustc 1.100
+// flags now that Infallible is `!`. lint attrs on the struct don't reach the generated impl, so it lives
+// in its own module. drop this once libp2p ships the fix
+// https://github.com/libp2p/rust-libp2p/issues/6600
+#[expect(unreachable_code, reason = "libp2p/rust-libp2p#6600")]
+mod behaviour {
+    use kameo::remote;
+    use libp2p::mdns;
+    use libp2p::swarm::NetworkBehaviour;
+
+    #[derive(NetworkBehaviour)]
+    pub struct ProductionBehaviour {
+        pub kameo: remote::Behaviour,
+        pub mdns: mdns::tokio::Behaviour,
+    }
 }
+
+use behaviour::{ProductionBehaviour, ProductionBehaviourEvent};
 
 // based on:
 // https://github.com/tqwewe/kameo/blob/main/examples/custom_swarm.rs
