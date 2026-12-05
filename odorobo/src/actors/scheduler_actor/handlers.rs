@@ -4,20 +4,28 @@ use std::ops::ControlFlow;
 use std::time::Instant;
 
 use ahash::AHashMap;
+use futures_util::future::join_all;
 use kameo::prelude::*;
+use libp2p::futures::TryStreamExt;
 use stable_eyre::{Report, eyre::eyre};
 use tracing::{info, warn};
+use ulid::Ulid;
 
+use crate::actors::agent_actor::AgentActor;
 use crate::ch_driver::actor::VMActor;
 use crate::messages::vm::{
-    AgentListVMs, AgentListVMsReply, CreateVM, CreateVMReply, DeleteVM, DeleteVMReply,
-    GetConsoleHistory, GetConsoleHistoryReply, GetVMInfo, GetVMInfoReply, SendConsoleInput,
-    SendConsoleInputReply, ShutdownVM, ShutdownVMReply,
+    AgentListVMs, AgentListVMsReply, CreateVM, CreateVMErrorKind, CreateVMReply, DeleteVM,
+    DeleteVMReply, GetConsoleHistory, GetConsoleHistoryReply, GetVMInfo, GetVMInfoReply,
+    SendConsoleInput, SendConsoleInputReply, ShutdownVM, ShutdownVMReply,
 };
 use crate::messages::{Ping, Pong};
-use crate::utils::actor_names::vm_actor_id;
+use crate::utils::actor_names::{AGENT, vm_actor_id};
 
-use super::{CachedActorKind, CachedVMActor, SchedulerActor, VmLifecycle, VmPlacement};
+use super::{
+    CachedActorKind, CreateAttempt, CreateDispatchOutcome, CreateReservation, DeleteAttempt,
+    OwnerDeleteResult, RejectedCreateSettlement, SchedulerActor, VmDeleteOwner, VmLookup,
+    VmTombstone,
+};
 
 /// Owns scheduler initialization and cleanup for linked remote actors.
 ///
@@ -37,6 +45,11 @@ impl Actor for SchedulerActor {
             agent_keepalive_tasks: AHashMap::new(),
             vm_actorid_ulid_map: AHashMap::new(),
             vm_manifests: AHashMap::new(),
+            vm_effective_manifests: AHashMap::new(),
+            vm_tombstones: AHashMap::new(),
+            known_agent_refs: AHashMap::new(),
+            delete_owner_last_seen: AHashMap::new(),
+            vm_delete_targets: AHashMap::new(),
             vm_placements: AHashMap::new(),
             vm_data_cache: AHashMap::new(),
             vm_keepalive_tasks: AHashMap::new(),
@@ -75,9 +88,9 @@ impl Actor for SchedulerActor {
 }
 /// Optimistically reserves a placement, then forwards VM creation to the chosen agent.
 ///
-/// A successful reply confirms agent acceptance, not observed VM execution. A failed
-/// request is rolled back only when discovery cannot find a VM actor, preserving state
-/// for eventual reconciliation when the request result was lost or delayed.
+/// A successful reply confirms agent acceptance, not observed VM execution. A rejection
+/// rolls back only this request's reservation. Startup failures are also checked for a
+/// leftover VM actor, and a lost or delayed reply keeps the agent as a possible owner.
 impl Message<CreateVM> for SchedulerActor {
     type Reply = Result<CreateVMReply, Report>;
 
@@ -86,71 +99,223 @@ impl Message<CreateVM> for SchedulerActor {
         msg: CreateVM,
         _ctx: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
-        if let Some(existing) = self.vm_manifests.get(&msg.vmid) {
-            if existing != &msg.config {
-                return Err(eyre!("conflicting create request for existing VM ID"));
-            }
-
-            let actor_id = self
-                .vm_actorid_ulid_map
-                .iter()
-                .find_map(|(actor_id, vmid)| (*vmid == msg.vmid).then(|| actor_id.to_bytes()));
-            return Ok(CreateVMReply {
-                config: Some(existing.clone()),
-                actor_id,
-            });
+        if let Some(reply) = self.admit_create(msg.vmid, &msg.config)? {
+            return Ok(reply);
         }
 
         let target_agent = self.schedule_agent(&msg)?;
+        self.remember_agent_ref(&target_agent);
+        let reservation = self.reserve_create(msg.vmid, msg.config.clone(), target_agent.id());
+        let attempt = attempt_create(&target_agent, &msg).await;
+        self.settle_create_attempt(&reservation, attempt)
+    }
+}
 
-        self.vm_manifests.insert(msg.vmid, msg.config.clone());
-        self.invalidate_pending_resources();
-        self.vm_placements
-            .entry(msg.vmid)
-            .or_default()
-            .push(VmPlacement {
-                agent_id: target_agent.id(),
-                lifecycle: VmLifecycle::Pending,
-                created_at: Instant::now(),
-                last_confirmed_at: None,
-            });
-        self.vm_data_cache
-            .entry(msg.vmid)
-            .or_default()
-            .push(CachedVMActor { actor_ref: None });
+pub(super) async fn attempt_create(
+    agent: &RemoteActorRef<AgentActor>,
+    msg: &CreateVM,
+) -> CreateAttempt {
+    match agent.ask(msg).await {
+        Ok(CreateVMReply {
+            error: Some(error),
+            error_kind,
+            ..
+        }) => CreateAttempt::Rejected {
+            error,
+            settlement: probe_rejected_create(agent, msg.vmid, error_kind).await,
+        },
+        Ok(reply) => CreateAttempt::Accepted(Box::new(reply)),
+        Err(error) => CreateAttempt::OutcomeUnknown(error.to_string()),
+    }
+}
 
-        let reply = target_agent.ask(&msg).await;
-
-        if let Ok(reply) = &reply
-            && let Some(actor_id_bytes) = &reply.actor_id
-            && let Ok(actor_id) = ActorId::from_bytes(actor_id_bytes)
-        {
-            self.vm_actorid_ulid_map.insert(actor_id, msg.vmid);
+async fn probe_rejected_create(
+    agent: &RemoteActorRef<AgentActor>,
+    vmid: Ulid,
+    kind: Option<CreateVMErrorKind>,
+) -> RejectedCreateSettlement {
+    if !rejected_create_needs_lookup(kind) {
+        return RejectedCreateSettlement::RollbackReservation;
+    }
+    let lookup = match RemoteActorRef::<VMActor>::lookup(vm_actor_id(vmid)).await {
+        Ok(Some(vm)) => VmLookup::Found(vm.id()),
+        Ok(None) => VmLookup::Missing,
+        Err(error) => {
+            warn!(?error, %vmid, "could not check for a VM actor after a rejected create");
+            VmLookup::Failed
         }
+    };
+    let cleanup_confirmed = if rejected_create_sends_cleanup(kind, lookup) {
+        Some(matches!(
+            agent.ask(&DeleteVM { vmid }).await,
+            Ok(DeleteVMReply { error: None })
+        ))
+    } else {
+        None
+    };
+    rejected_create_settlement(kind, lookup, cleanup_confirmed)
+}
 
-        if reply.is_err() {
-            let actor_exists = RemoteActorRef::<VMActor>::lookup(vm_actor_id(msg.vmid))
-                .await
-                .ok()
-                .flatten()
-                .is_some();
-            Self::rollback_failed_create(
-                msg.vmid,
-                actor_exists,
-                reply.as_ref().ok().and_then(|reply| {
-                    reply
-                        .actor_id
-                        .as_deref()
-                        .and_then(|bytes| ActorId::from_bytes(bytes).ok())
-                }),
-                &mut self.vm_actorid_ulid_map,
-                &mut self.vm_manifests,
-                &mut self.vm_placements,
-                &mut self.vm_data_cache,
-            );
+pub(super) const fn rejected_create_needs_lookup(kind: Option<CreateVMErrorKind>) -> bool {
+    !matches!(
+        kind,
+        Some(CreateVMErrorKind::NothingStarted | CreateVMErrorKind::ConflictsWithExistingVm)
+    )
+}
+
+pub(super) fn rejected_create_sends_cleanup(
+    kind: Option<CreateVMErrorKind>,
+    lookup: VmLookup,
+) -> bool {
+    kind == Some(CreateVMErrorKind::StartupFailed) && lookup == VmLookup::Missing
+}
+
+pub(super) fn rejected_create_settlement(
+    kind: Option<CreateVMErrorKind>,
+    lookup: VmLookup,
+    cleanup_confirmed: Option<bool>,
+) -> RejectedCreateSettlement {
+    if !rejected_create_needs_lookup(kind) {
+        return RejectedCreateSettlement::RollbackReservation;
+    }
+    match lookup {
+        VmLookup::Found(vm) => RejectedCreateSettlement::KeepVmOwner(vm),
+        VmLookup::Failed => RejectedCreateSettlement::KeepAgentOwner,
+        VmLookup::Missing => RejectedCreateSettlement::RollbackAndAwaitCleanup {
+            cleanup_confirmed: cleanup_confirmed.unwrap_or(false),
+        },
+    }
+}
+
+async fn attempt_vm_delete(
+    msg: &DeleteVM,
+    owner: VmDeleteOwner,
+    candidates: Vec<RemoteActorRef<AgentActor>>,
+) -> OwnerDeleteResult {
+    let mut errors = Vec::new();
+    let mut responded = false;
+    for agent in candidates {
+        match agent.ask(msg).await {
+            Ok(reply) => {
+                responded = true;
+                match reply.error {
+                    None => {
+                        return OwnerDeleteResult {
+                            owner,
+                            attempt: DeleteAttempt::Confirmed,
+                            responded,
+                        };
+                    }
+                    Some(error) => errors.push(error),
+                }
+            }
+            Err(error) => errors.push(error.to_string()),
         }
+    }
+    let attempt = if errors.is_empty() {
+        DeleteAttempt::Failed("missing agent for known VM owner".to_owned())
+    } else {
+        DeleteAttempt::Failed(errors.join("; "))
+    };
+    OwnerDeleteResult {
+        owner,
+        attempt,
+        responded,
+    }
+}
 
-        Ok(reply?)
+impl SchedulerActor {
+    pub(super) fn settle_create_attempt(
+        &mut self,
+        reservation: &CreateReservation,
+        attempt: CreateAttempt,
+    ) -> Result<CreateVMReply, Report> {
+        let vmid = reservation.vmid;
+        let agent_id = reservation.agent_id;
+        match attempt {
+            CreateAttempt::Accepted(reply) => {
+                let CreateVMReply {
+                    config, actor_id, ..
+                } = *reply;
+                self.mark_delete_owner_seen(VmDeleteOwner::agent(agent_id));
+                let vm_actor = actor_id
+                    .as_deref()
+                    .and_then(|bytes| ActorId::from_bytes(bytes).ok());
+                if self.vm_tombstones.contains_key(&vmid) {
+                    self.track_reported_vm_owner(vmid, VmDeleteOwner::agent(agent_id));
+                    if let Some(vm_actor) = vm_actor {
+                        self.track_reported_vm_owner(vmid, VmDeleteOwner::vm(vm_actor));
+                    }
+                } else {
+                    self.record_create_dispatch(
+                        vmid,
+                        agent_id,
+                        CreateDispatchOutcome::Accepted { vm_actor },
+                    );
+                    if let Some(effective_config) = &config {
+                        self.vm_effective_manifests
+                            .insert(vmid, effective_config.clone());
+                    }
+                }
+                Ok(CreateVMReply {
+                    config,
+                    actor_id,
+                    error: None,
+                    error_kind: None,
+                })
+            }
+            CreateAttempt::Rejected { error, settlement } => {
+                self.mark_delete_owner_seen(VmDeleteOwner::agent(agent_id));
+                self.apply_rejected_create(reservation, settlement);
+                Err(eyre!("agent failed to create VM: {error}"))
+            }
+            CreateAttempt::OutcomeUnknown(error) => {
+                self.record_create_dispatch(vmid, agent_id, CreateDispatchOutcome::OutcomeUnknown);
+                Err(eyre!(error))
+            }
+        }
+    }
+
+    pub(super) fn apply_rejected_create(
+        &mut self,
+        reservation: &CreateReservation,
+        settlement: RejectedCreateSettlement,
+    ) {
+        let vmid = reservation.vmid;
+        let agent_owner = VmDeleteOwner::agent(reservation.agent_id);
+        match settlement {
+            RejectedCreateSettlement::RollbackReservation => {
+                self.rollback_create_reservation(reservation);
+            }
+            RejectedCreateSettlement::KeepVmOwner(vm) => {
+                self.track_reported_vm_owner(vmid, VmDeleteOwner::vm(vm));
+            }
+            RejectedCreateSettlement::KeepAgentOwner => {
+                self.track_reported_vm_owner(vmid, agent_owner);
+            }
+            RejectedCreateSettlement::RollbackAndAwaitCleanup { cleanup_confirmed } => {
+                self.rollback_create_reservation(reservation);
+                self.settle_failed_create_cleanup(vmid, agent_owner, cleanup_confirmed);
+            }
+        }
+    }
+
+    pub(super) fn record_delete_results(
+        &mut self,
+        vmid: Ulid,
+        results: Vec<OwnerDeleteResult>,
+    ) -> Vec<String> {
+        let mut failures = Vec::new();
+        for result in results {
+            if result.responded {
+                self.mark_delete_owner_seen(result.owner);
+            }
+            if let DeleteAttempt::Failed(error) = &result.attempt {
+                failures.push(format!("{:?}: {error}", result.owner));
+            }
+            self.record_delete_attempt(vmid, result.owner, &result.attempt);
+        }
+        failures
     }
 }
 
@@ -204,14 +369,87 @@ impl Message<DeleteVM> for SchedulerActor {
         msg: DeleteVM,
         _ctx: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
-        let vm = RemoteActorRef::<VMActor>::lookup(vm_actor_id(msg.vmid)).await?;
-        tracing::trace!(?vm, "DeleteVM");
-        if let Some(vm) = vm {
-            vm.tell(&msg).send()?;
-            self.remove_vm_intent(msg.vmid);
-            Ok(DeleteVMReply)
+        let already_deleted = self.begin_vm_delete(msg.vmid);
+        let mut vms = RemoteActorRef::<VMActor>::lookup_all(vm_actor_id(msg.vmid));
+        while let Some(vm) = vms.try_next().await? {
+            let owner = VmDeleteOwner::vm(vm.id());
+            self.mark_delete_owner_seen(owner);
+            self.remember_vm_delete_owner(msg.vmid, owner);
+        }
+        let forgotten = self.forget_departed_delete_owners(Instant::now());
+        if forgotten.contains(&msg.vmid)
+            || (already_deleted && !self.vm_delete_targets.contains_key(&msg.vmid))
+        {
+            self.vm_tombstones.insert(msg.vmid, VmTombstone::Deleted);
+            return Ok(DeleteVMReply { error: None });
+        }
+        let mut discovered = RemoteActorRef::<AgentActor>::lookup_all(AGENT);
+        let mut available = AHashMap::new();
+        while let Some(agent) = discovered.try_next().await? {
+            available.insert(agent.id(), agent.clone());
+            self.remember_agent_ref(&agent);
+        }
+        let mut attempts: AHashMap<VmDeleteOwner, AHashMap<ActorId, _>> = AHashMap::new();
+        if self
+            .vm_delete_targets
+            .get(&msg.vmid)
+            .is_none_or(|targets| targets.is_empty())
+        {
+            available.extend(
+                self.agent_data_cache
+                    .values()
+                    .map(|agent| (agent.actor_ref.id(), agent.actor_ref.clone())),
+            );
+            for (id, agent) in &available {
+                attempts
+                    .entry(VmDeleteOwner::agent(*id))
+                    .or_default()
+                    .insert(*id, agent.clone());
+            }
         } else {
-            Err(eyre!("VM not found"))
+            let unconfirmed = self
+                .vm_delete_targets
+                .get(&msg.vmid)
+                .into_iter()
+                .flatten()
+                .filter(|(_, target)| !target.confirmed);
+            for (owner, target) in unconfirmed {
+                let candidates = attempts.entry(*owner).or_default();
+                candidates.extend(
+                    available
+                        .iter()
+                        .filter(|(id, _)| owner.matches_agent(**id))
+                        .map(|(id, agent)| (*id, agent.clone())),
+                );
+                if let Some(agent) = target
+                    .actor_ref
+                    .clone()
+                    .filter(|agent| owner.matches_agent(agent.id()))
+                {
+                    candidates.entry(agent.id()).or_insert(agent);
+                }
+            }
+        }
+        if attempts.is_empty() {
+            return if self.finish_vm_delete(msg.vmid) {
+                Ok(DeleteVMReply { error: None })
+            } else {
+                Err(eyre!("no agents can confirm VM teardown and CID release"))
+            };
+        }
+
+        let results = join_all(attempts.into_iter().map(|(owner, candidates)| {
+            attempt_vm_delete(&msg, owner, candidates.into_values().collect())
+        }))
+        .await;
+        let failures = self.record_delete_results(msg.vmid, results);
+        if failures.is_empty() && self.finish_vm_delete(msg.vmid) {
+            Ok(DeleteVMReply { error: None })
+        } else {
+            Err(eyre!(
+                "failed to release VM CID on one or more agents: {}",
+                failures.join("; ")
+            ))
         }
     }
 }
@@ -229,6 +467,7 @@ impl Message<ShutdownVM> for SchedulerActor {
         tracing::trace!(?vm, "ShutdownVM");
         if let Some(vm) = vm {
             vm.tell(&msg).send()?;
+            self.remember_vm_delete_owner(msg.vmid, VmDeleteOwner::vm(vm.id()));
             self.remove_vm_intent(msg.vmid);
             Ok(ShutdownVMReply)
         } else {
@@ -290,5 +529,52 @@ impl Message<Ping> for SchedulerActor {
 
     async fn handle(&mut self, _msg: Ping, _ctx: &mut Context<Self, Self::Reply>) -> Self::Reply {
         Pong
+    }
+}
+
+#[cfg(test)]
+mod create_intent_tests {
+    use crate::manifest::{VmManifest, same_create_intent};
+
+    fn vsock_manifest() -> VmManifest {
+        serde_json::from_str(include_str!(
+            "../../../../docs/fixtures/manifest/vsock.json"
+        ))
+        .expect("vsock fixture parses")
+    }
+
+    #[test]
+    fn automatic_and_explicit_cids_are_different_create_intents() {
+        let mut automatic = vsock_manifest();
+        automatic.desired.vsock.as_mut().unwrap().guest_cid = None;
+        let explicit = vsock_manifest();
+        assert!(!same_create_intent(&explicit, &automatic));
+        assert!(!same_create_intent(&automatic, &explicit));
+    }
+
+    #[test]
+    fn automatically_assigned_observed_cid_does_not_change_create_intent() {
+        let mut effective = vsock_manifest();
+        effective.desired.vsock.as_mut().unwrap().guest_cid = None;
+        effective.observed = Some(crate::manifest::ObservedState {
+            vsock_guest_cid: Some(42),
+            ..Default::default()
+        });
+        let mut requested = effective.clone();
+        requested.observed = None;
+
+        assert!(same_create_intent(&effective, &requested));
+    }
+
+    #[test]
+    fn requested_cid_or_other_manifest_changes_still_conflict() {
+        let existing = vsock_manifest();
+        let mut different_cid = vsock_manifest();
+        different_cid.desired.vsock.as_mut().unwrap().guest_cid = Some(43);
+        assert!(!same_create_intent(&existing, &different_cid));
+
+        let mut different_compute = vsock_manifest();
+        different_compute.desired.compute.vcpus = 8;
+        assert!(!same_create_intent(&existing, &different_compute));
     }
 }

@@ -34,7 +34,7 @@ use crate::actors::agent_actor::AgentActor;
 use crate::ch_driver::actor::VMActor;
 use crate::manifest::VmManifest;
 use crate::messages::agent::{AgentStatus, AgentStatusUpdate};
-use crate::messages::vm::GetVMInfoReply;
+use crate::messages::vm::{CreateVMReply, GetVMInfoReply};
 
 /// Internal discovery event that starts VM polling for a newly found actor.
 #[derive(Debug)]
@@ -86,6 +86,12 @@ struct AgentUpdaterStopped {
 #[derive(Debug)]
 struct ReconcileVmPlacements;
 
+#[derive(Debug)]
+struct ReconcileCreateFinished {
+    reservation: CreateReservation,
+    attempt: CreateAttempt,
+}
+
 /// The latest scheduler-approved status snapshot for an agent.
 ///
 /// The first accepted update must be a full snapshot. Later updates are
@@ -129,6 +135,99 @@ pub struct CachedVMActor {
     pub actor_ref: Option<RemoteActorRef<VMActor>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VmTombstone {
+    DeleteCleanupPending,
+    Deleted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum VmDeleteOwner {
+    Peer(libp2p::PeerId),
+    Agent(ActorId),
+    Vm(ActorId),
+}
+
+impl VmDeleteOwner {
+    fn agent(actor_id: ActorId) -> Self {
+        actor_id
+            .peer_id()
+            .copied()
+            .map_or(Self::Agent(actor_id), Self::Peer)
+    }
+
+    fn vm(actor_id: ActorId) -> Self {
+        actor_id
+            .peer_id()
+            .copied()
+            .map_or(Self::Vm(actor_id), Self::Peer)
+    }
+
+    fn matches_agent(self, actor_id: ActorId) -> bool {
+        self == Self::agent(actor_id)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct VmDeleteTarget {
+    actor_ref: Option<RemoteActorRef<AgentActor>>,
+    confirmed: bool,
+    recorded_at: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CreateDispatchOutcome {
+    Accepted { vm_actor: Option<ActorId> },
+    OutcomeUnknown,
+}
+
+// remembers what the reservation replaced so a rejected create can undo only its own changes
+#[derive(Debug, Clone)]
+struct CreateReservation {
+    vmid: Ulid,
+    agent_id: ActorId,
+    reserved_at: Instant,
+    previous_manifest: Option<VmManifest>,
+    previous_tombstone: Option<VmTombstone>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VmLookup {
+    Found(ActorId),
+    Missing,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RejectedCreateSettlement {
+    RollbackReservation,
+    KeepVmOwner(ActorId),
+    KeepAgentOwner,
+    RollbackAndAwaitCleanup { cleanup_confirmed: bool },
+}
+
+#[derive(Debug)]
+enum CreateAttempt {
+    Accepted(Box<CreateVMReply>),
+    Rejected {
+        error: String,
+        settlement: RejectedCreateSettlement,
+    },
+    OutcomeUnknown(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DeleteAttempt {
+    Confirmed,
+    Failed(String),
+}
+
+struct OwnerDeleteResult {
+    owner: VmDeleteOwner,
+    attempt: DeleteAttempt,
+    responded: bool,
+}
+
 /// An eventually consistent, in-memory VM scheduler.
 ///
 /// Public caches are exposed for inspection, but correlated maps must be
@@ -144,6 +243,11 @@ pub struct SchedulerActor {
     pub vm_actorid_ulid_map: AHashMap<ActorId, Ulid>,
     /// Canonical VM intent retained while a VM is reconciled or migrated.
     pub vm_manifests: AHashMap<Ulid, VmManifest>,
+    pub vm_effective_manifests: AHashMap<Ulid, VmManifest>,
+    vm_tombstones: AHashMap<Ulid, VmTombstone>,
+    known_agent_refs: AHashMap<VmDeleteOwner, RemoteActorRef<AgentActor>>,
+    delete_owner_last_seen: AHashMap<VmDeleteOwner, Instant>,
+    vm_delete_targets: AHashMap<Ulid, AHashMap<VmDeleteOwner, VmDeleteTarget>>,
     /// Desired and observed VM placements; multiple entries allow migration.
     pub vm_placements: AHashMap<Ulid, Vec<VmPlacement>>,
     /// VM actor references. `None` marks a placement awaiting discovery.

@@ -3,6 +3,7 @@
 //! Verifies paths for validity, returning errors when an invalid path is found
 use std::path::Path;
 
+use async_trait::async_trait;
 use cloud_hypervisor_client::models::VmConfig;
 use stable_eyre::{Result, eyre::eyre};
 use tracing::trace;
@@ -12,9 +13,10 @@ use super::ConfigTransform;
 #[derive(Debug, Clone)]
 pub struct PathVerify;
 
+#[async_trait]
 impl ConfigTransform for PathVerify {
     #[tracing::instrument(skip(config))]
-    fn transform(&self, vmid: &str, config: &mut VmConfig) -> Result<()> {
+    async fn transform(&self, vmid: &str, config: &mut VmConfig) -> Result<()> {
         trace!(%vmid, "Verifying paths");
         let config = config.clone();
         // payload path verification

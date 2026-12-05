@@ -25,6 +25,28 @@ pub struct CreateVMReply {
     pub config: Option<VmManifest>,
     /// Serialized ID of the VM actor created by the agent.
     pub actor_id: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_kind: Option<CreateVMErrorKind>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreateVMErrorKind {
+    NothingStarted,
+    ConflictsWithExistingVm,
+    StartupFailed,
+}
+
+impl CreateVMReply {
+    pub fn failed(kind: CreateVMErrorKind, error: impl Into<String>) -> Self {
+        Self {
+            config: None,
+            actor_id: None,
+            error: Some(error.into()),
+            error_kind: Some(kind),
+        }
+    }
 }
 
 /// Message to delete a VM's config from the agent, shutting it down
@@ -69,7 +91,10 @@ pub struct DeleteVM {
 }
 
 #[derive(Serialize, Deserialize, Reply, Debug, Clone)]
-pub struct DeleteVMReply;
+pub struct DeleteVMReply {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
 
 /// Shuts down a VM temporarily
 #[derive(Serialize, Deserialize, Debug, Clone)]

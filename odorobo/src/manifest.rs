@@ -4,7 +4,7 @@
 //! The manifest is the provider-neutral desired state exchanged with Odorobo;
 //! provider-specific configuration is produced by the driver.
 
-use std::{collections::BTreeMap, path::Path};
+use std::collections::BTreeMap;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize, de::Error as DeError};
@@ -45,10 +45,12 @@ pub enum ManifestError {
     IncompleteCloudInit,
     #[error("cloud-init user-data and meta-data must both be non-empty")]
     EmptyCloudInitData,
-    #[error("vsock requires a non-zero guest CID")]
+    #[error("vsock guest CID must be between 3 and 4294967294 when explicitly provided")]
     InvalidVsockCid,
-    #[error("vsock requires a non-empty absolute socket path")]
-    InvalidVsockSocket,
+    #[error("cloud-init vendor-data must not be empty")]
+    EmptyCloudInitVendorData,
+    #[error("cloud-init meta-data must declare an instance-id")]
+    MissingCloudInitInstanceId,
     #[error("affinity comparison for key {0} requires exactly one finite numeric value")]
     InvalidAffinityComparison(String),
 }
@@ -107,6 +109,26 @@ impl VmManifest {
             return Err(ManifestError::UnsupportedVersion(self.api_version));
         }
         self.desired.validate()
+    }
+}
+
+#[must_use]
+pub fn same_create_intent(existing: &VmManifest, requested: &VmManifest) -> bool {
+    without_node_assigned_state(existing) == without_node_assigned_state(requested)
+}
+
+// meta-data can be YAML or JSON and we don't want a YAML parser just for this,
+// so a top-level YAML key or a JSON key anywhere is good enough
+fn declares_instance_id(meta_data: &str) -> bool {
+    meta_data
+        .lines()
+        .any(|line| line.starts_with("instance-id:") || line.contains("\"instance-id\""))
+}
+
+fn without_node_assigned_state(manifest: &VmManifest) -> VmManifest {
+    VmManifest {
+        observed: None,
+        ..manifest.clone()
     }
 }
 
@@ -209,14 +231,24 @@ impl DesiredState {
             {
                 return Err(ManifestError::EmptyCloudInitData);
             }
+            if !cloud.meta_data.as_deref().is_some_and(declares_instance_id) {
+                return Err(ManifestError::MissingCloudInitInstanceId);
+            }
+            if cloud
+                .vendor_data
+                .as_deref()
+                .is_some_and(|data| data.trim().is_empty())
+            {
+                return Err(ManifestError::EmptyCloudInitVendorData);
+            }
         }
-        if let Some(vsock) = &self.vsock {
-            if vsock.guest_cid == 0 {
-                return Err(ManifestError::InvalidVsockCid);
-            }
-            if vsock.socket.trim().is_empty() || !Path::new(&vsock.socket).is_absolute() {
-                return Err(ManifestError::InvalidVsockSocket);
-            }
+        if self
+            .vsock
+            .as_ref()
+            .and_then(|vsock| vsock.guest_cid)
+            .is_some_and(|cid| !(3..u32::MAX).contains(&cid))
+        {
+            return Err(ManifestError::InvalidVsockCid);
         }
         Ok(())
     }
@@ -338,18 +370,26 @@ pub struct Boot {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
+#[allow(
+    clippy::struct_field_names,
+    reason = "field names follow cloud-init's standard file names"
+)]
 pub struct CloudInit {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_data: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meta_data: Option<String>,
+    /// optional `NoCloud` vendor-data for cloud-init
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor_data: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Vsock {
-    pub guest_cid: u32,
-    pub socket: String,
+    /// optional guest CID. If it's left out, the agent picks one and saves it
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_cid: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
@@ -368,6 +408,13 @@ pub struct ObservedState {
     /// Actionable failure detail when the observed status is `error`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// the node-local guest CID vsock is using. It's reported for runtime
+    /// inspection and migration, but it isn't a hard placement requirement
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vsock_guest_cid: Option<u32>,
+    /// host-side unix socket Cloud Hypervisor proxies guest vsock connections through
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vsock_socket: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
@@ -556,8 +603,7 @@ mod tests {
     fn rejects_invalid_vsock_and_metadata() {
         let mut manifest = minimal_manifest();
         manifest.desired.vsock = Some(Vsock {
-            guest_cid: 42,
-            socket: "/run/odorobo/vsock.sock".to_owned(),
+            guest_cid: Some(42),
         });
         assert_eq!(manifest.validate(), Ok(()));
 
@@ -566,21 +612,24 @@ mod tests {
             .vsock
             .as_mut()
             .expect("vsock exists")
-            .guest_cid = 0;
+            .guest_cid = Some(2);
         assert_eq!(manifest.validate(), Err(ManifestError::InvalidVsockCid));
-
-        let vsock = manifest.desired.vsock.as_mut().expect("vsock exists");
-        vsock.guest_cid = 42;
-        vsock.socket = "  ".to_owned();
-        assert_eq!(manifest.validate(), Err(ManifestError::InvalidVsockSocket));
 
         manifest
             .desired
             .vsock
             .as_mut()
             .expect("vsock exists")
-            .socket = "relative.sock".to_owned();
-        assert_eq!(manifest.validate(), Err(ManifestError::InvalidVsockSocket));
+            .guest_cid = Some(u32::MAX);
+        assert_eq!(manifest.validate(), Err(ManifestError::InvalidVsockCid));
+
+        manifest
+            .desired
+            .vsock
+            .as_mut()
+            .expect("vsock exists")
+            .guest_cid = None;
+        assert_eq!(manifest.validate(), Ok(()));
 
         manifest.desired.vsock = None;
         manifest.desired.metadata.name = "  ".to_owned();
@@ -608,10 +657,12 @@ mod tests {
             CloudInit {
                 user_data: Some("#cloud-config".to_owned()),
                 meta_data: None,
+                vendor_data: None,
             },
             CloudInit {
                 user_data: None,
                 meta_data: Some("instance-id: vm".to_owned()),
+                vendor_data: None,
             },
         ] {
             manifest.desired.cloud_init = Some(cloud_init);
@@ -622,15 +673,51 @@ mod tests {
             CloudInit {
                 user_data: Some("  ".to_owned()),
                 meta_data: Some("instance-id: vm".to_owned()),
+                vendor_data: None,
             },
             CloudInit {
                 user_data: Some("#cloud-config".to_owned()),
                 meta_data: Some("  ".to_owned()),
+                vendor_data: None,
             },
         ] {
             manifest.desired.cloud_init = Some(cloud_init);
             assert_eq!(manifest.validate(), Err(ManifestError::EmptyCloudInitData));
         }
+
+        for meta_data in ["local-hostname: vm", "  instance-id: nested"] {
+            manifest.desired.cloud_init = Some(CloudInit {
+                user_data: Some("#cloud-config".to_owned()),
+                meta_data: Some(meta_data.to_owned()),
+                vendor_data: None,
+            });
+            assert_eq!(
+                manifest.validate(),
+                Err(ManifestError::MissingCloudInitInstanceId)
+            );
+        }
+
+        for meta_data in [
+            "local-hostname: vm\ninstance-id: vm\n",
+            r#"{"instance-id": "vm"}"#,
+        ] {
+            manifest.desired.cloud_init = Some(CloudInit {
+                user_data: Some("#cloud-config".to_owned()),
+                meta_data: Some(meta_data.to_owned()),
+                vendor_data: None,
+            });
+            assert_eq!(manifest.validate(), Ok(()));
+        }
+
+        manifest.desired.cloud_init = Some(CloudInit {
+            user_data: Some("#cloud-config".to_owned()),
+            meta_data: Some("instance-id: vm".to_owned()),
+            vendor_data: Some("  ".to_owned()),
+        });
+        assert_eq!(
+            manifest.validate(),
+            Err(ManifestError::EmptyCloudInitVendorData)
+        );
     }
 
     #[test]

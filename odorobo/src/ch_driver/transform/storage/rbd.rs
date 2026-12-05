@@ -1,9 +1,13 @@
-use super::StorageDriver;
+use super::{Ownership, StorageDriver, command, wait_for_device};
 use async_trait::async_trait;
-use stable_eyre::{Result, eyre::eyre};
-use std::path::PathBuf;
+use serde::Deserialize;
+use stable_eyre::{
+    Result,
+    eyre::{WrapErr, eyre},
+};
+use std::{path::PathBuf, time::Duration};
 use tokio::process::Command;
-use tracing::{info, trace};
+use tracing::info;
 use url::Url;
 
 const CEPH_ID_ENV: &str = "CEPH_ID";
@@ -28,56 +32,49 @@ fn rbd_extra_args() -> Vec<String> {
     args
 }
 
-#[tracing::instrument]
-async fn rbd_map_list() -> Result<Vec<(String, String)>> {
-    // returns a list of (rbd_path, device_path) for all currently mapped rbd devices
-    let output = Command::new("rbd")
-        .args(rbd_extra_args())
-        .arg("device")
-        .arg("list")
-        .output()
-        .await
-        .map_err(|e| eyre!("Failed to execute rbd command: {e}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(eyre!("rbd command failed: {stderr}"));
-    }
-
-    let output_str = String::from_utf8_lossy(&output.stdout);
-    rbd_lines_list(&output_str)
+#[derive(Debug, Deserialize)]
+struct MappedDevice {
+    pool: String,
+    namespace: String,
+    name: String,
+    snap: String,
+    device: String,
 }
 
-#[tracing::instrument]
-fn rbd_lines_list(input: &str) -> Result<Vec<(String, String)>> {
-    let mut mappings = Vec::new();
-    for line in input.lines().skip(1) {
-        let mut parts = line.split_whitespace();
-        let _id = parts.next();
-        let Some(pool) = parts.next() else {
-            continue;
-        };
-        let Some(field) = parts.next() else {
-            continue;
-        };
-        let Some(next) = parts.next() else {
-            continue;
-        };
-        let Some(fifth) = parts.next() else {
-            continue;
-        };
-
-        // id  pool               namespace  image    snap  device
-        // 0   pool               foo        testimg    -   /dev/rbd0
-        if let Some(device) = parts.next() {
-            mappings.push((format!("{pool}/{next}"), device.to_owned()));
-        } else if fifth.starts_with("/dev/") {
-            // If namespace is empty, it may be omitted from the output.
-            mappings.push((format!("{pool}/{field}"), fifth.to_owned()));
+impl MappedDevice {
+    fn rbd_path(&self) -> String {
+        let mut path = self.pool.clone();
+        for component in [&self.namespace, &self.name] {
+            if !component.is_empty() {
+                path.push('/');
+                path.push_str(component);
+            }
         }
+        if self.snap != "-" {
+            path.push('@');
+            path.push_str(&self.snap);
+        }
+        path
     }
+}
 
-    trace!(?mappings, "Parsed RBD device list");
-    Ok(mappings)
+async fn mapped_devices() -> Result<Vec<MappedDevice>> {
+    let output = command::run(
+        Command::new("rbd")
+            .args(rbd_extra_args())
+            .args(["device", "list", "--format", "json"]),
+        "rbd device list",
+    )
+    .await?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(eyre!("rbd device list failed: {stderr}"));
+    }
+    parse_device_list(&output.stdout)
+}
+
+fn parse_device_list(json: &[u8]) -> Result<Vec<MappedDevice>> {
+    serde_json::from_slice(json).wrap_err("Failed to parse rbd device list output")
 }
 
 #[derive(Debug, Clone)]
@@ -91,60 +88,59 @@ impl RbdImage {
         format!("{}/{}", self.pool, self.image)
     }
 
-    /// Returns the udev-stable device path at `/dev/rbd/<pool>/<image>`.
     pub fn device_path(&self) -> PathBuf {
         PathBuf::from(format!("/dev/rbd/{}/{}", self.pool, self.image))
     }
 
-    /// Maps the RBD image to a kernel block device. If already mapped, this is a no-op.
-    #[tracing::instrument(skip(self))]
-    pub async fn map(&self) -> Result<()> {
+    async fn mapped_device(&self) -> Result<Option<String>> {
         let rbd_path = self.rbd_path();
-        let mappings = rbd_map_list().await?;
+        Ok(mapped_devices()
+            .await?
+            .into_iter()
+            .find(|device| device.rbd_path() == rbd_path)
+            .map(|device| device.device))
+    }
 
-        if mappings.iter().any(|(path, _)| path == &rbd_path) {
-            info!(?rbd_path, "RBD image already mapped, reusing");
-            return Ok(());
-        }
-
-        info!(?rbd_path, "Mapping RBD image to device");
-        let output = Command::new("rbd")
-            .args(rbd_extra_args())
-            .arg("device")
-            .arg("map")
-            .arg("--options")
-            .arg("noudev")
-            .arg(&rbd_path)
-            .output()
-            .await
-            .map_err(|e| eyre!("Failed to execute rbd command: {e}"))?;
+    async fn run_device_command(&self, action: &str, timeout: Duration) -> Result<()> {
+        let output = command::run_with_timeout(
+            Command::new("rbd")
+                .args(rbd_extra_args())
+                .args(["device", action, "--options", "noudev", "--"])
+                .arg(self.rbd_path()),
+            &format!("rbd device {action}"),
+            timeout,
+        )
+        .await?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(eyre!("rbd map failed: {stderr}"));
+            return Err(eyre!("rbd {action} failed: {stderr}"));
         }
         Ok(())
     }
 
-    /// Unmaps the RBD image from the kernel block device.
+    #[tracing::instrument(skip(self))]
+    pub async fn map(&self) -> Result<Ownership> {
+        if self.mapped_device().await?.is_some() {
+            info!(
+                rbd_path = self.rbd_path(),
+                "RBD image already mapped, reusing"
+            );
+            return Ok(Ownership::Borrowed);
+        }
+        info!(rbd_path = self.rbd_path(), "Mapping RBD image to device");
+        self.run_device_command("map", command::RBD_MAP_TIMEOUT)
+            .await?;
+        Ok(Ownership::Owned)
+    }
+
     #[tracing::instrument(skip(self))]
     pub async fn unmap(&self) -> Result<()> {
-        let rbd_path = self.rbd_path();
-        info!(?rbd_path, "Unmapping RBD image");
-        let output = Command::new("rbd")
-            .args(rbd_extra_args())
-            .arg("device")
-            .arg("unmap")
-            .arg("--options")
-            .arg("noudev")
-            .arg(&rbd_path)
-            .output()
-            .await
-            .map_err(|e| eyre!("Failed to execute rbd command: {e}"))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(eyre!("rbd unmap failed: {stderr}"));
+        if self.mapped_device().await?.is_none() {
+            return Ok(());
         }
-        Ok(())
+        info!(rbd_path = self.rbd_path(), "Unmapping RBD image");
+        self.run_device_command("unmap", command::DEFAULT_TIMEOUT)
+            .await
     }
 }
 
@@ -173,41 +169,42 @@ impl StorageDriver for RbdStorage {
         "rbd"
     }
 
+    fn resource_key(&self, uri: &Url) -> Result<String> {
+        Ok(format!("rbd://{}", RbdImage::try_from(uri)?.rbd_path()))
+    }
+
+    async fn acquire(&self, uri: &Url) -> Result<Ownership> {
+        RbdImage::try_from(uri)?.map().await
+    }
+
+    async fn is_attached(&self, uri: &Url) -> Result<bool> {
+        Ok(RbdImage::try_from(uri)?.mapped_device().await?.is_some())
+    }
+
     async fn resolve(&self, uri: &Url) -> Result<PathBuf> {
         let image = RbdImage::try_from(uri)?;
-        image.map().await?;
         // map() uses `--options noudev`: with udev enabled, the rbd CLI waits
         // for a udev event in its own network namespace, but rbd devices are
         // created in the host's namespace, so that wait never completes in a
         // container. The kernel uevent still reaches the host's udevd, so the
-        // stable path appears shortly after the map. Wait up to 10s (100 x
-        // 100ms steps) for it, and fall back to the kernel device name (e.g.
-        // /dev/rbd0) when the host has no ceph udev rule.
+        // stable path appears shortly after the map. Fall back to the kernel
+        // device name (e.g. /dev/rbd0) when the host has no ceph udev rule.
         let udev_path = image.device_path();
-        for _ in 0..100 {
-            if udev_path.exists() {
-                return Ok(udev_path);
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        if wait_for_device(&udev_path).await {
+            return Ok(udev_path);
         }
-        let device = rbd_map_list()
-            .await?
-            .into_iter()
-            .find(|(path, _)| path == &image.rbd_path())
-            .map(|(_, device)| device)
-            .ok_or_else(|| {
-                eyre!(
-                    "RBD image {} is mapped but no device name was found",
-                    image.rbd_path()
-                )
-            })?;
+        let device = image.mapped_device().await?.ok_or_else(|| {
+            eyre!(
+                "RBD image {} is mapped but no device name was found",
+                image.rbd_path()
+            )
+        })?;
         info!(?device, "udev path not available, using kernel device name");
         Ok(PathBuf::from(device))
     }
 
     async fn release(&self, uri: &Url) -> Result<()> {
-        let image = RbdImage::try_from(uri)?;
-        image.unmap().await
+        RbdImage::try_from(uri)?.unmap().await
     }
 }
 
@@ -229,13 +226,28 @@ mod tests {
     }
 
     #[test]
-    fn test_rbd_lines_list() {
-        let input = "\
-id  pool               namespace  image    snap  device
-0   kessoku-blockpool             testimg  -     /dev/rbd0";
-        let mappings = rbd_lines_list(input).unwrap();
-        assert_eq!(mappings.len(), 1);
-        assert_eq!(mappings[0].0, "kessoku-blockpool/testimg");
-        assert_eq!(mappings[0].1, "/dev/rbd0");
+    fn device_list_identity_includes_namespace_and_snapshot() {
+        let devices = parse_device_list(
+            br#"[
+                {"id":"0","pool":"pool","namespace":"","name":"image","snap":"-","device":"/dev/rbd0"},
+                {"id":"1","pool":"pool","namespace":"ns","name":"image","snap":"-","device":"/dev/rbd1"},
+                {"id":"2","pool":"pool","namespace":"ns","name":"image","snap":"snap","device":"/dev/rbd2"},
+                {"id":"3","pool":"pool","namespace":"","name":"image","snap":"snap","device":"/dev/rbd3"}
+            ]"#,
+        )
+        .unwrap();
+        let mappings: Vec<_> = devices
+            .iter()
+            .map(|device| (device.rbd_path(), device.device.as_str()))
+            .collect();
+        assert_eq!(
+            mappings,
+            [
+                ("pool/image".to_owned(), "/dev/rbd0"),
+                ("pool/ns/image".to_owned(), "/dev/rbd1"),
+                ("pool/ns/image@snap".to_owned(), "/dev/rbd2"),
+                ("pool/image@snap".to_owned(), "/dev/rbd3"),
+            ]
+        );
     }
 }

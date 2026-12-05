@@ -3,7 +3,7 @@
 //! as if we're simply just stripping the prefix
 //! e.g. `file:///path/to/disk.img` -> `/path/to/disk.img`
 
-use super::StorageDriver;
+use super::{Ownership, StorageDriver};
 use async_trait::async_trait;
 use stable_eyre::{Result, eyre::eyre};
 use std::path::PathBuf;
@@ -32,12 +32,20 @@ impl StorageDriver for FileStorage {
         "file"
     }
 
+    async fn acquire(&self, uri: &Url) -> Result<Ownership> {
+        FileTarget::try_from(uri)?;
+        Ok(Ownership::Borrowed)
+    }
+
+    async fn is_attached(&self, _uri: &Url) -> Result<bool> {
+        Ok(false)
+    }
+
     async fn resolve(&self, uri: &Url) -> Result<PathBuf> {
         Ok(FileTarget::try_from(uri)?.path)
     }
 
     async fn release(&self, _uri: &Url) -> Result<()> {
-        // No resources to release for file storage
         Ok(())
     }
 }
