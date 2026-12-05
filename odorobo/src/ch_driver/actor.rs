@@ -29,11 +29,13 @@ use tokio::{
 use tracing::{debug, error, info, trace, warn};
 
 /// Cloud Hypervisor-specific state for an in-progress receive migration.
+#[derive(Default)]
 pub struct MigrationState {
     pub listening_address: String,
     /// The task handle for the migration process.
     pub migration_task: Option<JoinHandle<Result<()>>>,
     receive_succeeded: Arc<AtomicBool>,
+    receive_finished: Arc<AtomicBool>,
     completion_task: Option<JoinHandle<()>>,
     receive_abort: Option<tokio::task::AbortHandle>,
     console_attach_task: Option<JoinHandle<()>>,
@@ -41,7 +43,26 @@ pub struct MigrationState {
     previous_manifest: Option<VmManifest>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ReceiveOutcome {
+    InFlight,
+    Succeeded,
+    Failed,
+}
+
 impl MigrationState {
+    // MigrationFinished is a remote message, so any swarm peer can send one.
+    // only what the receive task itself recorded counts
+    fn receive_outcome(&self) -> ReceiveOutcome {
+        if self.receive_succeeded.load(Ordering::SeqCst) {
+            ReceiveOutcome::Succeeded
+        } else if self.receive_finished.load(Ordering::SeqCst) {
+            ReceiveOutcome::Failed
+        } else {
+            ReceiveOutcome::InFlight
+        }
+    }
+
     fn uncommitted_reservation(&mut self) -> Option<VsockCidReservation> {
         if self.receive_succeeded.load(Ordering::SeqCst) {
             self.uncommitted_cid_reservation = None;
@@ -341,6 +362,11 @@ fn allocate_vsock_cid(
         return Ok(Some(reservation));
     }
     vsock_cids.release(vmid, None)?;
+    // a CID observed somewhere else isn't in use here, so don't report it
+    if let Some(observed) = manifest.observed.as_mut() {
+        observed.vsock_guest_cid = None;
+        observed.vsock_socket = None;
+    }
     Ok(None)
 }
 
@@ -828,14 +854,10 @@ impl Message<MigrateVMReceive> for VMActor {
 
         let receive_succeeded = Arc::new(AtomicBool::new(false));
         self.migration_state = Some(MigrationState {
-            migration_task: None,
             receive_succeeded: Arc::clone(&receive_succeeded),
-            completion_task: None,
-            receive_abort: None,
-            console_attach_task: None,
-            listening_address: String::new(),
             uncommitted_cid_reservation: cid_reservation,
             previous_manifest: self.manifest.clone(),
+            ..MigrationState::default()
         });
         if let Err(error) = record_vmm_process(
             &self.vsock_cids,
@@ -850,8 +872,8 @@ impl Message<MigrateVMReceive> for VMActor {
             };
         }
 
-        // Translate before opening a receive socket so invalid intent cannot
-        // leave behind a migration listener that can never complete.
+        // translate first so a bad manifest can't leave behind a migration
+        // listener that never completes
         let runtime_dir = VMInstance::runtime_dir_for(&self.vmid.to_string());
         let resolved_manifest = manifest_with_resolved_vsock_cid(&prep_manifest);
         let config = match to_vm_config_off_runtime(resolved_manifest, runtime_dir).await {
@@ -914,6 +936,7 @@ impl Message<MigrateVMReceive> for VMActor {
             && let Some(migration_task) = migration_state.migration_task.take()
         {
             let actor_ref = ctx.actor_ref().clone();
+            let receive_finished = Arc::clone(&migration_state.receive_finished);
             migration_state.receive_abort = Some(migration_task.abort_handle());
             migration_state.completion_task = Some(tokio::spawn(async move {
                 let succeeded = match migration_task.await {
@@ -927,6 +950,7 @@ impl Message<MigrateVMReceive> for VMActor {
                         false
                     }
                 };
+                receive_finished.store(true, Ordering::SeqCst);
                 if let Err(error) = actor_ref.tell(MigrationFinished { succeeded }).await {
                     error!(?error, "failed to notify actor that migration finished");
                 }
@@ -950,9 +974,21 @@ impl Message<MigrationFinished> for VMActor {
         msg: MigrationFinished,
         ctx: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
-        if msg.succeeded {
-            if let Some(mut state) = self.migration_state.take() {
-                if let Some(task) = state.console_attach_task.take() {
+        let outcome = self
+            .migration_state
+            .as_ref()
+            .map(MigrationState::receive_outcome);
+        match outcome {
+            None => {
+                warn!(vmid = %self.vmid, reported = msg.succeeded, "received migration finished notification with no active migration state");
+            }
+            Some(ReceiveOutcome::InFlight) => {
+                warn!(vmid = %self.vmid, reported = msg.succeeded, "ignoring migration finished notice while the receive is still running");
+            }
+            Some(ReceiveOutcome::Succeeded) => {
+                if let Some(mut state) = self.migration_state.take()
+                    && let Some(task) = state.console_attach_task.take()
+                {
                     task.abort();
                 }
                 // a no-op when the retry task already attached, since attach_socket
@@ -965,15 +1001,14 @@ impl Message<MigrationFinished> for VMActor {
                     warn!(vmid = %self.vmid, ?error, "failed to attach console after migration");
                 }
                 info!(vmid = %self.vmid, "migration finished successfully");
-            } else {
-                warn!(vmid = %self.vmid, "received migration finished notification with no active migration state");
             }
-        } else if let Some(state) = self.migration_state.as_ref() {
-            self.manifest.clone_from(&state.previous_manifest);
-            warn!(vmid = %self.vmid, "migration failed; stopping receiver before rolling back CID reservation");
-            ctx.stop();
-        } else {
-            warn!(vmid = %self.vmid, "received migration failed notification with no active migration state");
+            Some(ReceiveOutcome::Failed) => {
+                if let Some(state) = self.migration_state.as_ref() {
+                    self.manifest.clone_from(&state.previous_manifest);
+                }
+                warn!(vmid = %self.vmid, "migration failed; stopping receiver before rolling back CID reservation");
+                ctx.stop();
+            }
         }
     }
 }
@@ -981,7 +1016,7 @@ impl Message<MigrationFinished> for VMActor {
 #[cfg(test)]
 mod vsock_manifest_tests {
     use super::{
-        FailedStartupCleanup, MigrationState, VMCleanupRecord, allocate_vsock_cid,
+        FailedStartupCleanup, MigrationState, ReceiveOutcome, VMCleanupRecord, allocate_vsock_cid,
         manifest_with_resolved_vsock_cid, migration_vsock_cid, rollback_vsock_cid,
         validate_migration_manifest,
     };
@@ -1089,19 +1124,26 @@ mod vsock_manifest_tests {
         let reservation = allocator.reserve(vmid, Some(47)).unwrap();
         let receive_succeeded = Arc::new(AtomicBool::new(false));
         let mut state = MigrationState {
-            listening_address: String::new(),
-            migration_task: None,
             receive_succeeded: Arc::clone(&receive_succeeded),
-            completion_task: None,
-            receive_abort: None,
-            console_attach_task: None,
             uncommitted_cid_reservation: Some(reservation),
-            previous_manifest: None,
+            ..MigrationState::default()
         };
         receive_succeeded.store(true, Ordering::SeqCst);
         rollback_vsock_cid(&allocator, vmid, state.uncommitted_reservation()).unwrap();
         drop(allocator.ensure_no_active_lease(vmid).unwrap_err());
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn migration_notices_only_count_once_the_receive_task_finished() {
+        use std::sync::atomic::Ordering;
+        let state = MigrationState::default();
+        // a forged failure mid-receive must not roll anything back
+        assert_eq!(state.receive_outcome(), ReceiveOutcome::InFlight);
+        state.receive_finished.store(true, Ordering::SeqCst);
+        assert_eq!(state.receive_outcome(), ReceiveOutcome::Failed);
+        state.receive_succeeded.store(true, Ordering::SeqCst);
+        assert_eq!(state.receive_outcome(), ReceiveOutcome::Succeeded);
     }
 
     #[test]
@@ -1133,6 +1175,9 @@ mod vsock_manifest_tests {
                 .unwrap()
                 .is_none()
         );
+        let observed = manifest.observed.as_ref().unwrap();
+        assert_eq!(observed.vsock_guest_cid, None);
+        assert_eq!(observed.vsock_socket, None);
         assert_eq!(
             allocator
                 .reserve(ulid::Ulid::generate(), Some(42))

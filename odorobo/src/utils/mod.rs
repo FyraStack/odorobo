@@ -1,6 +1,7 @@
 pub mod actor_names;
 pub mod lockfile;
 
+use crate::paths::parent_dir;
 use aide::OperationIo;
 use api_error::ApiError;
 use kameo::prelude::*;
@@ -63,6 +64,42 @@ mod tests {
 
         fs::write(&path, b"garbage").unwrap();
         drop(load_or_create_identity(&path).unwrap_err());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn bare_file_name_key_path_uses_the_current_directory() {
+        // cargo runs unit tests from the package directory, so this lands there
+        let name = format!("odorobo-relative-peer-key-{}", ulid::Ulid::generate());
+        let path = Path::new(&name);
+        let first = load_or_create_identity(path);
+        let second = load_or_create_identity(path);
+        drop(fs::remove_file(path));
+        assert_eq!(
+            first.unwrap().public().to_peer_id(),
+            second.unwrap().public().to_peer_id()
+        );
+    }
+
+    #[test]
+    fn existing_key_is_read_without_following_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory =
+            std::env::temp_dir().join(format!("odorobo-peer-key-link-{}", ulid::Ulid::generate()));
+        let path = directory.join("peer-key");
+        let expected = load_or_create_identity(&path).unwrap();
+
+        // loose permissions only warn, the key still loads
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        let loaded = load_or_create_identity(&path).unwrap();
+        assert_eq!(loaded.public().to_peer_id(), expected.public().to_peer_id());
+
+        let link = directory.join("linked-key");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        let error = read_existing_key(&link).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ELOOP));
+        drop(load_or_create_identity(&link).unwrap_err());
         fs::remove_dir_all(directory).unwrap();
     }
 
@@ -163,44 +200,68 @@ pub struct ProductionBehaviour {
 // https://github.com/tqwewe/kameo/blob/main/examples/custom_swarm.rs
 // https://docs.page/tqwewe/kameo/distributed-actors/custom-swarm-configuration
 fn load_or_create_identity(path: &Path) -> Result<Keypair> {
-    match fs::read(path) {
-        Ok(bytes) => {
-            return Keypair::from_protobuf_encoding(&bytes)
-                .wrap_err_with(|| format!("invalid libp2p key at {}", path.display()));
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(error)
-                .wrap_err_with(|| format!("failed to read libp2p key at {}", path.display()));
-        }
+    if let Some(bytes) = read_existing_key(path)
+        .wrap_err_with(|| format!("failed to read libp2p key at {}", path.display()))?
+    {
+        return Keypair::from_protobuf_encoding(&bytes)
+            .wrap_err_with(|| format!("invalid libp2p key at {}", path.display()));
     }
 
     let keypair = Keypair::generate_ed25519();
     let encoded = keypair.to_protobuf_encoding()?;
-    let parent = path
-        .parent()
+    let parent = parent_dir(path)
         .ok_or_else(|| eyre!("libp2p key path {} has no parent", path.display()))?;
     fs::create_dir_all(parent).wrap_err("failed to create libp2p key directory")?;
-    let temp_path = path.with_extension(format!("tmp-{}", std::process::id()));
+    // create_new won't follow a planted symlink or reuse a leftover file's permissions
+    let temp_path = path.with_extension(format!("tmp-{}", ulid::Ulid::generate()));
     let mut file = OpenOptions::new()
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .write(true)
         .mode(0o600)
         .open(&temp_path)
         .wrap_err("failed to create libp2p key")?;
-    let saved = file
+    let written = file
         .write_all(&encoded)
         .and_then(|()| file.sync_all())
         .and_then(|()| fs::rename(&temp_path, path));
-    if saved.is_err() {
+    if let Err(error) = written {
         drop(fs::remove_file(&temp_path));
+        return Err(error)
+            .wrap_err_with(|| format!("failed to save libp2p key to {}", path.display()));
     }
-    saved
-        .and_then(|()| File::open(parent)?.sync_all())
-        .wrap_err_with(|| format!("failed to save libp2p key to {}", path.display()))?;
+    File::open(parent)
+        .and_then(|directory| directory.sync_all())
+        .wrap_err_with(|| format!("failed to sync libp2p key directory {}", parent.display()))?;
     info!(path = %path.display(), "generated new libp2p identity");
     Ok(keypair)
+}
+
+// one handle for both the permission check and the read, so they can't see two
+// different files. a symlinked key is refused outright
+fn read_existing_key(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mode = file.metadata()?.permissions().mode() & 0o777;
+    if mode & 0o077 != 0 {
+        warn!(
+            path = %path.display(),
+            mode = format_args!("{mode:o}"),
+            "libp2p key is accessible by its group or other users, it should be 0600"
+        );
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
 }
 
 pub fn connect_to_swarm(peer_key_path: &Path) -> Result<PeerId> {

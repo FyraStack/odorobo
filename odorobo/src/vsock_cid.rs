@@ -4,7 +4,6 @@ use std::{
     io::Write,
     os::unix::fs::OpenOptionsExt,
     path::PathBuf,
-    sync::atomic::{AtomicU64, Ordering},
 };
 
 use serde::{Deserialize, Serialize};
@@ -15,13 +14,14 @@ use stable_eyre::{
 use tracing::warn;
 use ulid::Ulid;
 
+use crate::paths::parent_dir;
+
 const FIRST_GUEST_CID: u32 = 3;
 const MAX_GUEST_CID: u32 = u32::MAX - 1;
 const REGISTRY_VERSION: u32 = 3;
 const BOOT_ID_PATH: &str = "/proc/sys/kernel/random/boot_id";
 const REGISTRY_ENV: &str = "ODOROBO_VSOCK_CID_REGISTRY";
 const DEFAULT_REGISTRY: &str = "/var/lib/odorobo/vsock-cids.json";
-static NEXT_TEMP_FILE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug)]
 pub struct VsockCidAllocator {
@@ -281,9 +281,7 @@ impl VsockCidAllocator {
     }
 
     fn with_registry<T>(&self, update: impl FnOnce(&mut Registry) -> Result<T>) -> Result<T> {
-        let parent = self
-            .registry_path
-            .parent()
+        let parent = parent_dir(&self.registry_path)
             .ok_or_else(|| eyre!("vsock CID registry path has no parent"))?;
         fs::create_dir_all(parent).wrap_err("failed to create vsock CID registry directory")?;
 
@@ -368,14 +366,12 @@ impl VsockCidAllocator {
     }
 
     fn write_registry(&self, registry: &Registry) -> Result<()> {
-        let parent = self
-            .registry_path
-            .parent()
-            .expect("validated registry parent");
-        let suffix = NEXT_TEMP_FILE.fetch_add(1, Ordering::Relaxed);
+        let parent = parent_dir(&self.registry_path).expect("validated registry parent");
+        // a pid and counter can repeat after a crash and reboot and trip over a
+        // leftover temp file, a ULID won't
         let temp_path = self
             .registry_path
-            .with_extension(format!("json.tmp-{}-{suffix}", std::process::id()));
+            .with_extension(format!("json.tmp-{}", Ulid::generate()));
         let result = (|| -> Result<()> {
             let mut file = OpenOptions::new()
                 .create_new(true)
@@ -770,5 +766,40 @@ mod tests {
         let zombie = running.replace(") S ", ") Z ");
         assert_eq!(live_start_time_from_stat(&zombie).unwrap(), None);
         drop(live_start_time_from_stat("42 (truncated) S 1 2").unwrap_err());
+    }
+
+    #[test]
+    fn temp_files_left_by_an_earlier_boot_dont_block_writes() {
+        let harness = Harness::new();
+        fs::create_dir_all(&harness.directory).unwrap();
+        // the name a pid-and-counter scheme would pick first after a reboot
+        let leftover = harness
+            .allocator
+            .registry_path
+            .with_extension(format!("json.tmp-{}-0", std::process::id()));
+        fs::write(&leftover, b"half written").unwrap();
+        for _ in 0..3 {
+            harness.reserve(Ulid::generate(), None).unwrap();
+        }
+        assert_eq!(fs::read(&leftover).unwrap(), b"half written");
+    }
+
+    #[test]
+    fn bare_file_name_registry_uses_the_current_directory() {
+        // cargo runs unit tests from the package directory, so this lands there
+        let name = format!("odorobo-relative-cids-{}.json", Ulid::generate());
+        let mut allocator = VsockCidAllocator::new(&name);
+        allocator.fake_host = Some(Arc::new(FakeHost::default()));
+        let vmid = Ulid::generate();
+        let reserved = allocator.reserve(vmid, Some(42));
+        let released = reserved
+            .as_ref()
+            .map(|reservation| allocator.release(vmid, Some(reservation.token)));
+        drop(fs::remove_file(&name));
+        drop(fs::remove_file(
+            std::path::Path::new(&name).with_extension("json.lock"),
+        ));
+        released.unwrap().unwrap();
+        assert_eq!(reserved.unwrap().cid, 42);
     }
 }

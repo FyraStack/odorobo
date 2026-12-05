@@ -87,10 +87,8 @@ impl Actor for SchedulerActor {
     }
 }
 /// Optimistically reserves a placement, then forwards VM creation to the chosen agent.
-///
-/// A successful reply confirms agent acceptance, not observed VM execution. A rejection
-/// rolls back only this request's reservation. Startup failures are also checked for a
-/// leftover VM actor, and a lost or delayed reply keeps the agent as a possible owner.
+// an Ok reply only means the agent accepted the create. a lost or late reply keeps
+// the agent as a possible owner since it might've created the VM anyway
 impl Message<CreateVM> for SchedulerActor {
     type Reply = Result<CreateVMReply, Report>;
 

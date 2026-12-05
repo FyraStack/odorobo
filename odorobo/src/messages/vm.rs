@@ -39,7 +39,7 @@ pub enum CreateVMErrorKind {
 }
 
 impl CreateVMReply {
-    pub fn failed(kind: CreateVMErrorKind, error: impl Into<String>) -> Self {
+    pub fn failed<E: Into<String>>(kind: CreateVMErrorKind, error: E) -> Self {
         Self {
             config: None,
             actor_id: None,

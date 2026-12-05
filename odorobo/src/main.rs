@@ -8,6 +8,7 @@ pub mod http_api;
 mod manifest;
 pub mod messages;
 pub mod networking;
+mod paths;
 pub mod types;
 mod utils;
 mod vsock_cid;

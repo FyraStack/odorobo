@@ -12,6 +12,24 @@ const LEASE_FILE_NAME: &str = "storage-leases.json";
 pub struct PersistedLease {
     pub key: String,
     pub uri: Url,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_release: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending: bool,
+}
+
+impl PersistedLease {
+    pub const fn pending(key: String, uri: Url) -> Self {
+        Self {
+            key,
+            uri,
+            handle: None,
+            failed_release: None,
+            pending: true,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]

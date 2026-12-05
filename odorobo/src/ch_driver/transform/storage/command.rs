@@ -25,7 +25,7 @@ impl RunningCommand {
 
     fn kill_process_group(&mut self) {
         // SAFETY: spawn put the child in a new group whose id is its PID.
-        // That id is always positive, so this can't hit our own process group
+        // that id is always positive, so this can't hit our own process group
         unsafe {
             libc::kill(
                 self.process_group_id
