@@ -1,4 +1,4 @@
-use super::{Acquisition, StorageDriver, UDEV_WAIT, command, wait_for_udev_link};
+use super::{Acquisition, StorageDriver, UDEV_WAIT, command, parse_exact, wait_for_udev_link};
 use async_trait::async_trait;
 use serde::Deserialize;
 use stable_eyre::{
@@ -65,10 +65,16 @@ async fn mapped_devices() -> Result<Vec<MappedDevice>> {
     )
     .await?;
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(eyre!("rbd device list failed: {stderr}"));
+        return Err(rbd_failure("device list", &output));
     }
     parse_device_list(&output.stdout)
+}
+
+fn rbd_failure(action: &str, output: &Output) -> stable_eyre::Report {
+    eyre!(
+        "rbd {action} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    )
 }
 
 fn parse_device_list(json: &[u8]) -> Result<Vec<MappedDevice>> {
@@ -87,6 +93,13 @@ fn printed_device(stdout: &[u8]) -> Result<PathBuf> {
         "rbd device map printed {device:?} instead of a /dev/rbdN device"
     );
     Ok(PathBuf::from(device))
+}
+
+fn heads<'a>(devices: &'a [MappedDevice], image: &RbdImage) -> Vec<&'a MappedDevice> {
+    devices
+        .iter()
+        .filter(|mapped| mapped.is_head_of(image))
+        .collect()
 }
 
 fn describe_devices(devices: &[&MappedDevice]) -> String {
@@ -125,10 +138,7 @@ fn map_listing_problem(
         Ok(devices) => devices,
         Err(error) => return Some(format!("couldn't list mappings after the map: {error:#}")),
     };
-    let ours: Vec<_> = devices
-        .iter()
-        .filter(|mapped| mapped.is_head_of(image))
-        .collect();
+    let ours = heads(&devices, image);
     match ours.as_slice() {
         [only] if only.device == device => None,
         [] => Some("the map printed a device but no mapping is listed".to_owned()),
@@ -146,10 +156,7 @@ fn map_listing_problem(
 // a pending lease means we might have mapped it right before dying. one head
 // mapping is ours to adopt. several can't be told apart, so leave them alone
 fn adopt_from_listing(image: &RbdImage, devices: &[MappedDevice]) -> Option<Acquisition> {
-    let heads: Vec<_> = devices
-        .iter()
-        .filter(|mapped| mapped.is_head_of(image))
-        .collect();
+    let heads = heads(devices, image);
     match heads.as_slice() {
         [] => None,
         [only] => Some(Acquisition::owned_handle(only.device.clone())),
@@ -187,9 +194,8 @@ fn fallback_device(
         );
         return Ok(handle.to_path_buf());
     }
-    devices
-        .iter()
-        .find(|mapped| mapped.is_head_of(image))
+    heads(devices, image)
+        .first()
         .map(|mapped| mapped.device.clone())
         .ok_or_else(|| {
             eyre!(
@@ -215,13 +221,14 @@ impl RbdImage {
     }
 
     async fn is_mapped(&self) -> Result<bool> {
-        Ok(mapped_devices()
-            .await?
-            .iter()
-            .any(|mapped| mapped.is_head_of(self)))
+        Ok(!heads(&mapped_devices().await?, self).is_empty())
     }
 
-    async fn run_device_command(action: &str, target: &OsStr, timeout: Duration) -> Result<Output> {
+    async fn run_device_command<T: AsRef<OsStr>>(
+        action: &str,
+        target: T,
+        timeout: Duration,
+    ) -> Result<Output> {
         command::run_with_timeout(
             Command::new("rbd")
                 .args(rbd_extra_args())
@@ -243,15 +250,10 @@ impl RbdImage {
             return Ok(Acquisition::borrowed());
         }
         info!(rbd_path = self.rbd_path(), "Mapping RBD image to device");
-        let output = Self::run_device_command(
-            "map",
-            OsStr::new(&self.rbd_path()),
-            command::RBD_MAP_TIMEOUT,
-        )
-        .await?;
+        let output =
+            Self::run_device_command("map", self.rbd_path(), command::RBD_MAP_TIMEOUT).await?;
         if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(eyre!("rbd map failed: {stderr}"));
+            return Err(rbd_failure("map", &output));
         }
         confirm_map(self, &output.stdout, mapped_devices().await)
     }
@@ -265,44 +267,17 @@ impl RbdImage {
             return Ok(());
         }
         info!(rbd_path = self.rbd_path(), ?device, "Unmapping RBD device");
-        let output =
-            Self::run_device_command("unmap", device.as_os_str(), command::DEFAULT_TIMEOUT).await?;
+        let output = Self::run_device_command("unmap", device, command::DEFAULT_TIMEOUT).await?;
         if !output.status.success() && maps_image(&mapped_devices().await?, self, device) {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(eyre!("rbd unmap failed: {stderr}"));
+            return Err(rbd_failure("unmap", &output));
         }
         Ok(())
     }
-}
 
-impl RbdImage {
-    // check the raw URI before URL parsing can normalize dot segments or strip
-    // whitespace and control characters. pool names stay case-sensitive like in
-    // Ceph, so any rewrite by the parser gets rejected below
+    // pool names stay case-sensitive like in Ceph, and the url crate leaves
+    // non-special hosts alone, so the exact round-trip check is enough
     pub(super) fn parse_uri(value: &str) -> Result<Self> {
-        let resource = value
-            .strip_prefix("rbd://")
-            .ok_or_else(|| eyre!("RBD storage URI must use the rbd:// scheme"))?;
-        let (pool, image) = resource
-            .split_once('/')
-            .ok_or_else(|| eyre!("RBD URI must have a pool and one image path segment"))?;
-        validate_rbd_component(pool, "pool")?;
-        ensure!(
-            !image.contains('/'),
-            "RBD URI supports only rbd://<pool>/<image>; namespaces and nested image paths are not supported"
-        );
-        validate_rbd_component(image, "image")?;
-
-        let parsed =
-            Url::parse(value).map_err(|error| eyre!("Invalid RBD storage URI: {error}"))?;
-        let parsed_image = Self::from_parsed(&parsed)?;
-        // refusing any parser rewrite means we can't quietly pick a different
-        // pool or image than the one the original URI named
-        ensure!(
-            parsed_image.pool == pool && parsed_image.image == image,
-            "RBD URI components must not change during URL normalization"
-        );
-        Ok(parsed_image)
+        Self::from_parsed(&parse_exact(value)?)
     }
 
     fn from_parsed(uri: &Url) -> Result<Self> {
@@ -345,10 +320,8 @@ impl RbdImage {
 impl TryFrom<&Url> for RbdImage {
     type Error = stable_eyre::Report;
 
-    // same rules as the raw manifest check, so `canonical_uri`, `resource_key` and
-    // `acquire` don't depend on `parse_storage_uri` having run first
     fn try_from(uri: &Url) -> Result<Self, Self::Error> {
-        Self::parse_uri(uri.as_str())
+        Self::from_parsed(uri)
     }
 }
 
@@ -357,7 +330,6 @@ fn validate_rbd_component(value: &str, name: &str) -> Result<()> {
         || value == "."
         || value == ".."
         || value.starts_with('-')
-        || value.contains('%')
         || value.chars().any(|character| {
             !(character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '.'))
         })
@@ -547,9 +519,8 @@ mod tests {
                 ..mapping("", "-", "/dev/rbd3")
             },
         ];
-        let heads: Vec<_> = devices
-            .iter()
-            .filter(|mapped| mapped.is_head_of(&image()))
+        let heads: Vec<_> = heads(&devices, &image())
+            .into_iter()
             .map(|mapped| mapped.device.clone())
             .collect();
         assert_eq!(heads, [PathBuf::from("/dev/rbd0")]);

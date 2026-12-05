@@ -14,18 +14,7 @@ use stable_eyre::{
 use tracing::warn;
 use ulid::Ulid;
 
-// `Path::parent` gives `""` for a bare file name, which can't be opened or
-// created. that means the current directory. this is also in utils, but the lib
-// crate doesn't build that module
-fn parent_dir(path: &std::path::Path) -> Option<&std::path::Path> {
-    path.parent().map(|parent| {
-        if parent.as_os_str().is_empty() {
-            std::path::Path::new(".")
-        } else {
-            parent
-        }
-    })
-}
+use crate::paths::parent_dir;
 
 const FIRST_GUEST_CID: u32 = 3;
 const MAX_GUEST_CID: u32 = u32::MAX - 1;

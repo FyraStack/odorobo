@@ -1,7 +1,7 @@
 //! iSCSI initiator transformer for storage backend
 //! resolves iscsi:// URIs by logging into the iSCSI target and returning the local
 //! block device path for the specified target and LUN, e.g. /dev/disk/by-path/ip-*
-use super::{Acquisition, Ownership, StorageDriver, UDEV_WAIT, command, wait_for_udev_link};
+use super::{Acquisition, StorageDriver, UDEV_WAIT, command, parse_exact, wait_for_udev_link};
 use async_trait::async_trait;
 use stable_eyre::{
     Result,
@@ -172,12 +172,12 @@ impl ISCSITarget {
     }
 
     #[tracing::instrument(skip(self))]
-    pub async fn attach(&self) -> Result<Ownership> {
+    pub async fn attach(&self) -> Result<Acquisition> {
         if self
             .has_matching_session_at(Path::new("/sys/class"))
             .await?
         {
-            return Ok(Ownership::Borrowed);
+            return Ok(Acquisition::borrowed());
         }
         info!(?self, "Attaching iSCSI target");
         let output = command::run_with_timeout(
@@ -196,9 +196,9 @@ impl ISCSITarget {
             ));
         }
         if confirms_exactly_one_new_login(&output.stdout, &self.iqn) {
-            Ok(Ownership::Owned)
+            Ok(Acquisition::owned())
         } else {
-            Ok(Ownership::Borrowed)
+            Ok(Acquisition::borrowed())
         }
     }
 
@@ -239,6 +239,64 @@ impl ISCSITarget {
             return Err(eyre!("iscsiadm logout failed: {stderr}"));
         }
         Ok(())
+    }
+
+    pub(super) fn parse_uri(value: &str) -> Result<Self> {
+        Self::try_from(&parse_exact(value)?)
+    }
+
+    // only for releasing and probing what a lease recorded. the session is
+    // what gets logged out, so the LUN doesn't matter there
+    fn from_lease(uri: &Url) -> Result<Self> {
+        Self::from_url(uri, LunPolicy::DefaultsToZero)
+    }
+
+    fn from_url(uri: &Url, lun_policy: LunPolicy) -> Result<Self> {
+        ensure!(
+            uri.scheme() == "iscsi",
+            "iSCSI storage URI must use the iscsi:// scheme"
+        );
+        // CHAP secrets belong in the node record, not a URI that ends up in the
+        // registry key and logs
+        ensure!(
+            uri.username().is_empty() && uri.password().is_none(),
+            "iSCSI storage URI must not include credentials"
+        );
+        ensure!(
+            uri.query().is_none() && uri.fragment().is_none(),
+            "iSCSI storage URI must not include a query or fragment"
+        );
+        let host_ip = uri
+            .host_str()
+            .filter(|host| !host.is_empty())
+            .ok_or_else(|| eyre!("iSCSI URI must have a portal host"))?;
+        validate_portal_host(host_ip)?;
+        let port = uri.port().unwrap_or(3260);
+        ensure!(port != 0, "iSCSI portal port must not be 0");
+        let host = format_portal(host_ip, port);
+        let segments: Vec<_> = uri.path_segments().into_iter().flatten().collect();
+        let (iqn, lun) = match (segments.as_slice(), lun_policy) {
+            ([iqn] | [iqn, ""], LunPolicy::DefaultsToZero) => (*iqn, 0),
+            ([iqn, lun], _) => (*iqn, parse_lun(lun)?),
+            _ => {
+                return Err(eyre!(
+                    "iSCSI URI must be iscsi://<portal>/<iqn>/<lun>, got {} path segment(s)",
+                    segments.len()
+                ));
+            }
+        };
+        ensure!(!iqn.is_empty(), "iSCSI URI must have a target IQN");
+        // path segments aren't decoded, so an encoded IQN would log into the
+        // wrong target name
+        ensure!(
+            !iqn.contains('%'),
+            "iSCSI target IQN must not be percent-encoded"
+        );
+        Ok(Self {
+            host,
+            iqn: iqn.to_owned(),
+            lun,
+        })
     }
 }
 
@@ -355,27 +413,6 @@ async fn portal_matches(
     Ok(false)
 }
 
-impl ISCSITarget {
-    // check the raw URI before URL parsing can normalize dot segments or strip
-    // whitespace and control characters, same idea as the RBD raw check
-    pub(super) fn parse_uri(value: &str) -> Result<Self> {
-        let resource = value
-            .strip_prefix("iscsi://")
-            .ok_or_else(|| eyre!("iSCSI storage URI must use the iscsi:// scheme"))?;
-        let parsed =
-            Url::parse(value).map_err(|error| eyre!("Invalid iSCSI storage URI: {error}"))?;
-        let target = Self::try_from(&parsed)?;
-        // the raw path has to be exactly what the parser kept. otherwise something
-        // like `/iqn/../other/0` would quietly log into a different target
-        let raw_path = resource.find('/').map_or("", |start| &resource[start..]);
-        ensure!(
-            raw_path == parsed.path(),
-            "iSCSI URI path must not change during URL normalization"
-        );
-        Ok(target)
-    }
-}
-
 impl TryFrom<&Url> for ISCSITarget {
     type Error = stable_eyre::Report;
 
@@ -392,64 +429,6 @@ enum LunPolicy {
     // older agents treated a missing LUN as 0, so their leases can still hold
     // `iscsi://<portal>/<iqn>` and teardown has to be able to read them back
     DefaultsToZero,
-}
-
-impl ISCSITarget {
-    // only for releasing and probing what a lease recorded. the session is
-    // what gets logged out, so the LUN doesn't matter there
-    fn from_lease(uri: &Url) -> Result<Self> {
-        Self::from_url(uri, LunPolicy::DefaultsToZero)
-    }
-
-    fn from_url(uri: &Url, lun_policy: LunPolicy) -> Result<Self> {
-        ensure!(
-            uri.scheme() == "iscsi",
-            "iSCSI storage URI must use the iscsi:// scheme"
-        );
-        // CHAP secrets belong in the node record, not a URI that ends up in the
-        // registry key and logs
-        ensure!(
-            uri.username().is_empty() && uri.password().is_none(),
-            "iSCSI storage URI must not include credentials"
-        );
-        ensure!(
-            uri.query().is_none() && uri.fragment().is_none(),
-            "iSCSI storage URI must not include a query or fragment"
-        );
-        let host_ip = uri
-            .host_str()
-            .filter(|host| !host.is_empty())
-            .ok_or_else(|| eyre!("iSCSI URI must have a portal host"))?;
-        validate_portal_host(host_ip)?;
-        let port = uri.port().unwrap_or(3260);
-        ensure!(port != 0, "iSCSI portal port must not be 0");
-        let host = format_portal(host_ip, port);
-        let segments: Vec<_> = uri.path_segments().into_iter().flatten().collect();
-        let (iqn, lun) = match (segments.as_slice(), lun_policy) {
-            ([iqn, lun], _) if lun_policy == LunPolicy::Required || !lun.is_empty() => {
-                (*iqn, parse_lun(lun)?)
-            }
-            ([iqn] | [iqn, ""], LunPolicy::DefaultsToZero) => (*iqn, 0),
-            _ => {
-                return Err(eyre!(
-                    "iSCSI URI must be iscsi://<portal>/<iqn>/<lun>, got {} path segment(s)",
-                    segments.len()
-                ));
-            }
-        };
-        ensure!(!iqn.is_empty(), "iSCSI URI must have a target IQN");
-        // path segments aren't decoded, so an encoded IQN would log into the
-        // wrong target name
-        ensure!(
-            !iqn.contains('%'),
-            "iSCSI target IQN must not be percent-encoded"
-        );
-        Ok(Self {
-            host,
-            iqn: iqn.to_owned(),
-            lun,
-        })
-    }
 }
 
 /* the url crate lets `,` `;` `=` and friends through in non-special hosts.
@@ -526,7 +505,7 @@ impl StorageDriver for ISCSIStorage {
     }
 
     async fn acquire(&self, uri: &Url) -> Result<Acquisition> {
-        ISCSITarget::try_from(uri)?.attach().await.map(Into::into)
+        ISCSITarget::try_from(uri)?.attach().await
     }
 
     async fn is_attached(&self, uri: &Url) -> Result<bool> {
@@ -564,7 +543,7 @@ impl StorageDriver for ISCSIStorage {
 
 #[cfg(test)]
 mod tests {
-    use super::super::StorageDriverTransformer;
+    use super::super::{Ownership, StorageDriverTransformer};
     use super::*;
     use std::sync::{
         Arc,
@@ -680,7 +659,7 @@ mod tests {
             }
             self.logins.fetch_add(1, Ordering::SeqCst);
             synthetic_session(&self.root, 17, self.persistent, Some(self.runtime)).await;
-            Ok(Ownership::Owned.into())
+            Ok(Acquisition::owned())
         }
 
         async fn is_attached(&self, uri: &Url) -> Result<bool> {

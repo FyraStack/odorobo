@@ -1,6 +1,7 @@
 pub mod actor_names;
 pub mod lockfile;
 
+use crate::paths::parent_dir;
 use aide::OperationIo;
 use api_error::ApiError;
 use kameo::prelude::*;
@@ -68,13 +69,6 @@ mod tests {
 
     #[test]
     fn bare_file_name_key_path_uses_the_current_directory() {
-        assert_eq!(parent_dir(Path::new("peer-key")), Some(Path::new(".")));
-        assert_eq!(
-            parent_dir(Path::new("keys/peer-key")),
-            Some(Path::new("keys"))
-        );
-        assert_eq!(parent_dir(Path::new("/")), None);
-
         // cargo runs unit tests from the package directory, so this lands there
         let name = format!("odorobo-relative-peer-key-{}", ulid::Ulid::generate());
         let path = Path::new(&name);
@@ -268,18 +262,6 @@ fn read_existing_key(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
     Ok(Some(bytes))
-}
-
-// `Path::parent` gives `""` for a bare file name, which can't be opened or
-// created. that means the current directory
-fn parent_dir(path: &Path) -> Option<&Path> {
-    path.parent().map(|parent| {
-        if parent.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            parent
-        }
-    })
 }
 
 pub fn connect_to_swarm(peer_key_path: &Path) -> Result<PeerId> {

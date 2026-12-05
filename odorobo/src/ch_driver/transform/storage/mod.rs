@@ -4,7 +4,7 @@ use cloud_hypervisor_client::models::VmConfig;
 use lease_file::PersistedLease;
 use stable_eyre::{
     Result,
-    eyre::{WrapErr, eyre},
+    eyre::{WrapErr, ensure, eyre},
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -44,19 +44,17 @@ impl Acquisition {
         }
     }
 
+    pub const fn owned() -> Self {
+        Self {
+            ownership: Ownership::Owned,
+            handle: None,
+        }
+    }
+
     pub const fn owned_handle(handle: PathBuf) -> Self {
         Self {
             ownership: Ownership::Owned,
             handle: Some(handle),
-        }
-    }
-}
-
-impl From<Ownership> for Acquisition {
-    fn from(ownership: Ownership) -> Self {
-        Self {
-            ownership,
-            handle: None,
         }
     }
 }
@@ -95,10 +93,7 @@ pub trait StorageDriver: Send + Sync {
     // claims a resource whose lease was written right before acquire and never
     // confirmed bc the agent died in between. `None` means nothing to claim
     async fn adopt(&self, uri: &Url) -> Result<Option<Acquisition>> {
-        Ok(self
-            .is_attached(uri)
-            .await?
-            .then(|| Ownership::Owned.into()))
+        Ok(self.is_attached(uri).await?.then(Acquisition::owned))
     }
 }
 
@@ -188,7 +183,7 @@ fn attached_after_failed_acquire(key: &str, backend: &dyn StorageDriver) -> Acqu
         );
         Acquisition::borrowed()
     } else {
-        Ownership::Owned.into()
+        Acquisition::owned()
     }
 }
 
@@ -347,10 +342,7 @@ impl StorageDriverTransformer {
             Arc::clone(registry.slots.entry(key.to_owned()).or_default())
         };
         let mut guard = slot.lock().await;
-        if let Err(error) = settle_pending(key, &mut guard).await {
-            drop(guard);
-            return Err(error);
-        }
+        settle_pending(key, &mut guard).await?;
         if let Some(state) = guard.as_mut() {
             if let Some(error) = &state.failed_release {
                 return Err(eyre!(
@@ -360,11 +352,9 @@ impl StorageDriverTransformer {
             state.vmids.insert(vmid.to_owned());
             return Ok(state.handle.clone());
         }
-        if let Err(error) = self.mark_pending(vmid, key, uri, backend).await {
-            self.prune(key, &slot);
-            drop(guard);
-            return Err(error);
-        }
+        self.mark_pending(vmid, key, uri, backend)
+            .await
+            .inspect_err(|_| self.prune(key, &slot))?;
         let (acquisition, result) = match backend.acquire(uri).await {
             Ok(acquisition) => {
                 let handle = acquisition.handle.clone();
@@ -421,13 +411,7 @@ impl StorageDriverTransformer {
         let mut leases = lease_file::load(root, vmid)
             .wrap_err_with(|| format!("Failed to load storage leases for VM {vmid}"))?;
         leases.retain(|lease| lease.key != key);
-        leases.push(PersistedLease {
-            key: key.to_owned(),
-            uri: uri.clone(),
-            handle: None,
-            failed_release: None,
-            pending: true,
-        });
+        leases.push(PersistedLease::pending(key.to_owned(), uri.clone()));
         lease_file::save(root, vmid, leases)
             .wrap_err_with(|| format!("Failed to persist pending storage lease for VM {vmid}"))
     }
@@ -462,10 +446,7 @@ impl StorageDriverTransformer {
             return Ok(());
         };
         let mut guard = slot.lock().await;
-        if let Err(error) = settle_pending(key, &mut guard).await {
-            drop(guard);
-            return Err(error);
-        }
+        settle_pending(key, &mut guard).await?;
         if guard.is_none() {
             self.prune(key, &slot);
         }
@@ -579,12 +560,20 @@ fn raw_uri_scheme(path: &str) -> Option<String> {
     .then(|| scheme.to_ascii_lowercase())
 }
 
+// rejects any URI the parser rewrote (dot segments, stripped whitespace, scheme
+// casing, re-encoding) so a fixed-up URI can't quietly name something else
+fn parse_exact(value: &str) -> Result<Url> {
+    let parsed = Url::parse(value).map_err(|error| eyre!("Invalid storage URI: {error}"))?;
+    ensure!(
+        parsed.as_str() == value,
+        "Storage URI must not change during URL normalization"
+    );
+    Ok(parsed)
+}
+
 fn parse_storage_uri(path: &str) -> Result<Option<Url>> {
     match Url::parse(path) {
         Ok(uri) => {
-            // check every URL the parser thinks is RBD or iSCSI against the
-            // original input. this rejects casing and parser cleanup/normalization
-            // instead of quietly mapping a fixed-up URI
             match uri.scheme() {
                 "rbd" => {
                     rbd::RbdImage::parse_uri(path)?;
@@ -596,29 +585,22 @@ fn parse_storage_uri(path: &str) -> Result<Option<Url>> {
             }
             Ok(Some(uri))
         }
-        // same case-insensitive scheme check for every built-in backend, so
-        // `ISCSI://[` or `FILE://[` fails closed just like `RBD://[`
-        Err(error)
-            if matches!(
-                raw_uri_scheme(path).as_deref(),
-                Some("rbd" | "iscsi" | "file")
-            ) =>
-        {
-            Err(eyre!("Invalid supported storage URI: {error}"))
-        }
-        // plain local paths like `/var/lib/disk.img` are supposed to land here
-        // and get left alone. only warn when the input looks like a URI
-        Err(error) => {
-            if let Some(scheme) = raw_uri_scheme(path) {
+        Err(error) => match raw_uri_scheme(path).as_deref() {
+            // same case-insensitive check for every built-in backend, so
+            // `ISCSI://[` or `FILE://[` fails closed just like `RBD://[`
+            Some("rbd" | "iscsi" | "file") => Err(eyre!("Invalid supported storage URI: {error}")),
+            Some(scheme) => {
                 warn!(
                     scheme,
                     path,
                     %error,
                     "Disk path looks like a URI but failed to parse, leaving disk path unchanged"
                 );
+                Ok(None)
             }
-            Ok(None)
-        }
+            // plain local paths like `/var/lib/disk.img` land here and get left alone
+            None => Ok(None),
+        },
     }
 }
 
@@ -680,12 +662,12 @@ mod tests {
         release_needs_handle: bool,
     }
 
-    struct MockStorage(Arc<Mutex<MockState>>);
+    struct MockStorage(Arc<Mutex<MockState>>, &'static str);
 
     #[async_trait]
     impl StorageDriver for MockStorage {
         fn scheme(&self) -> &'static str {
-            "mock"
+            self.1
         }
 
         fn release_needs_handle(&self) -> bool {
@@ -705,7 +687,7 @@ mod tests {
                 _ => Ok(state
                     .handle
                     .clone()
-                    .map_or_else(|| Ownership::Owned.into(), Acquisition::owned_handle)),
+                    .map_or_else(Acquisition::owned, Acquisition::owned_handle)),
             };
             state.attached.insert(uri.to_string());
             drop(state);
@@ -759,7 +741,7 @@ mod tests {
             lease_root: lease_root.map(Path::to_owned),
             ..StorageDriverTransformer::new()
                 .with_backend(file::FileStorage)
-                .with_backend(MockStorage(Arc::clone(state)))
+                .with_backend(MockStorage(Arc::clone(state), "mock"))
         }
     }
 
@@ -896,33 +878,6 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    struct RbdMockStorage(Arc<Mutex<MockState>>);
-
-    #[async_trait]
-    impl StorageDriver for RbdMockStorage {
-        fn scheme(&self) -> &'static str {
-            "rbd"
-        }
-
-        async fn acquire(&self, uri: &Url) -> Result<Acquisition> {
-            self.0.lock().unwrap().acquisitions.push(uri.to_string());
-            Ok(Ownership::Owned.into())
-        }
-
-        async fn is_attached(&self, _uri: &Url) -> Result<bool> {
-            Ok(false)
-        }
-
-        async fn resolve(&self, _uri: &Url, _handle: Option<&Path>) -> Result<PathBuf> {
-            Ok(PathBuf::from("/dev/fake-rbd"))
-        }
-
-        async fn release(&self, uri: &Url, _handle: Option<&Path>) -> Result<()> {
-            self.0.lock().unwrap().releases.push(uri.to_string());
-            Ok(())
-        }
-    }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn malformed_rbd_uris_are_rejected_before_backend_or_lease_changes() {
         let state = Arc::new(Mutex::new(MockState::default()));
@@ -930,7 +885,7 @@ mod tests {
         let transformer = StorageDriverTransformer {
             registry: Arc::clone(&registry),
             lease_root: None,
-            ..StorageDriverTransformer::new().with_backend(RbdMockStorage(Arc::clone(&state)))
+            ..StorageDriverTransformer::new().with_backend(MockStorage(Arc::clone(&state), "rbd"))
         };
 
         for (index, path) in [
@@ -1147,13 +1102,7 @@ mod tests {
         lease_file::save(
             root,
             vmid,
-            vec![PersistedLease {
-                key: uri.to_string(),
-                uri,
-                handle: None,
-                failed_release: None,
-                pending: true,
-            }],
+            vec![PersistedLease::pending(uri.to_string(), uri)],
         )
         .unwrap();
     }

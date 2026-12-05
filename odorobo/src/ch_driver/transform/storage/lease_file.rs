@@ -20,6 +20,18 @@ pub struct PersistedLease {
     pub pending: bool,
 }
 
+impl PersistedLease {
+    pub const fn pending(key: String, uri: Url) -> Self {
+        Self {
+            key,
+            uri,
+            handle: None,
+            failed_release: None,
+            pending: true,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct LeaseFile {
     leases: Vec<PersistedLease>,

@@ -1,5 +1,5 @@
 use std::fs::{File, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
@@ -10,17 +10,11 @@ const LOCKFILE: &str = "/var/lock/odorobo.lock";
  * file never blocks the next start
  *
  * we never remove the file. unlinking it while another process has it open
- * would let two instances each lock a different inode
+ * would let two instances each lock a different inode. dropping the Lockfile
+ * just closes the fd, which is enough to release the flock
  */
-pub struct Lockfile(Option<File>);
-
-impl Drop for Lockfile {
-    fn drop(&mut self) {
-        if self.0.take().is_some() {
-            // closing the fd releases the flock
-            tracing::debug!("released lockfile");
-        }
-    }
+pub struct Lockfile {
+    _file: Option<File>,
 }
 
 /// Create an odorobo lockfile
@@ -29,7 +23,7 @@ impl Drop for Lockfile {
 pub fn init_lockfile(cfg: &crate::config::Config) -> Result<Lockfile, String> {
     if cfg.no_lockfile.unwrap_or_default() {
         tracing::info!("Skipping lockfile due to `no_lockfile`");
-        return Ok(Lockfile(None));
+        return Ok(Lockfile { _file: None });
     }
     acquire(Path::new(LOCKFILE))
 }
@@ -58,25 +52,22 @@ fn acquire(path: &Path) -> Result<Lockfile, String> {
     if let Err(e) = f.try_lock() {
         let holder = std::fs::read_to_string(path).unwrap_or_default();
         let holder = holder.trim();
-        return Err(if holder.is_empty() {
-            format!(
-                "{} is locked by another odorobo instance: {e}",
-                path.display()
-            )
+        let pid = if holder.is_empty() {
+            String::new()
         } else {
-            format!(
-                "{} is locked by another odorobo instance (pid {holder}): {e}",
-                path.display()
-            )
-        });
+            format!(" (pid {holder})")
+        };
+        return Err(format!(
+            "{} is locked by another odorobo instance{pid}: {e}",
+            path.display()
+        ));
     }
     // only touch the contents once we hold the lock
     f.set_len(0)
-        .and_then(|()| f.seek(SeekFrom::Start(0)).map(drop))
         .and_then(|()| writeln!(f, "{}", std::process::id()))
         .and_then(|()| f.flush())
         .map_err(|e| format!("cannot write to {}: {e:?}", path.display()))?;
-    Ok(Lockfile(Some(f)))
+    Ok(Lockfile { _file: Some(f) })
 }
 
 /// Register termination signals to watch
