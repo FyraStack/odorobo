@@ -49,6 +49,8 @@ pub enum ManifestError {
     InvalidVsockCid,
     #[error("cloud-init vendor-data must not be empty")]
     EmptyCloudInitVendorData,
+    #[error("cloud-init meta-data must declare an instance-id")]
+    MissingCloudInitInstanceId,
     #[error("affinity comparison for key {0} requires exactly one finite numeric value")]
     InvalidAffinityComparison(String),
 }
@@ -113,6 +115,14 @@ impl VmManifest {
 #[must_use]
 pub fn same_create_intent(existing: &VmManifest, requested: &VmManifest) -> bool {
     without_node_assigned_state(existing) == without_node_assigned_state(requested)
+}
+
+// meta-data can be YAML or JSON and we don't want a YAML parser just for this,
+// so a top-level YAML key or a JSON key anywhere is good enough
+fn declares_instance_id(meta_data: &str) -> bool {
+    meta_data
+        .lines()
+        .any(|line| line.starts_with("instance-id:") || line.contains("\"instance-id\""))
 }
 
 fn without_node_assigned_state(manifest: &VmManifest) -> VmManifest {
@@ -220,6 +230,9 @@ impl DesiredState {
                     .is_some_and(|data| data.trim().is_empty())
             {
                 return Err(ManifestError::EmptyCloudInitData);
+            }
+            if !cloud.meta_data.as_deref().is_some_and(declares_instance_id) {
+                return Err(ManifestError::MissingCloudInitInstanceId);
             }
             if cloud
                 .vendor_data
@@ -670,6 +683,30 @@ mod tests {
         ] {
             manifest.desired.cloud_init = Some(cloud_init);
             assert_eq!(manifest.validate(), Err(ManifestError::EmptyCloudInitData));
+        }
+
+        for meta_data in ["local-hostname: vm", "  instance-id: nested"] {
+            manifest.desired.cloud_init = Some(CloudInit {
+                user_data: Some("#cloud-config".to_owned()),
+                meta_data: Some(meta_data.to_owned()),
+                vendor_data: None,
+            });
+            assert_eq!(
+                manifest.validate(),
+                Err(ManifestError::MissingCloudInitInstanceId)
+            );
+        }
+
+        for meta_data in [
+            "local-hostname: vm\ninstance-id: vm\n",
+            r#"{"instance-id": "vm"}"#,
+        ] {
+            manifest.desired.cloud_init = Some(CloudInit {
+                user_data: Some("#cloud-config".to_owned()),
+                meta_data: Some(meta_data.to_owned()),
+                vendor_data: None,
+            });
+            assert_eq!(manifest.validate(), Ok(()));
         }
 
         manifest.desired.cloud_init = Some(CloudInit {

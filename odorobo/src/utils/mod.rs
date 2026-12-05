@@ -189,9 +189,14 @@ fn load_or_create_identity(path: &Path) -> Result<Keypair> {
         .mode(0o600)
         .open(&temp_path)
         .wrap_err("failed to create libp2p key")?;
-    file.write_all(&encoded)
+    let saved = file
+        .write_all(&encoded)
         .and_then(|()| file.sync_all())
-        .and_then(|()| fs::rename(&temp_path, path))
+        .and_then(|()| fs::rename(&temp_path, path));
+    if saved.is_err() {
+        drop(fs::remove_file(&temp_path));
+    }
+    saved
         .and_then(|()| File::open(parent)?.sync_all())
         .wrap_err_with(|| format!("failed to save libp2p key to {}", path.display()))?;
     info!(path = %path.display(), "generated new libp2p identity");

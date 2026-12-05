@@ -1,6 +1,10 @@
 use super::{
-    CachedActorKind, CachedVMActor, CreateDispatchOutcome, DeleteAttempt, SchedulerActor,
-    VmLifecycle, VmPlacement, VmTombstone,
+    CachedActorKind, CachedVMActor, CreateAttempt, CreateDispatchOutcome, DeleteAttempt,
+    OwnerDeleteResult, RejectedCreateSettlement, SchedulerActor, VmDeleteOwner, VmLifecycle,
+    VmLookup, VmPlacement, VmTombstone,
+    handlers::{
+        rejected_create_needs_lookup, rejected_create_sends_cleanup, rejected_create_settlement,
+    },
     scheduling::{
         affinity_delta, evaluate_affinity_rule, evaluate_table_value, has_capacity,
         pending_resources_for_agent,
@@ -12,6 +16,7 @@ use crate::manifest::{
     DesiredState, Metadata, MetadataTable, Operator, VmManifest,
 };
 use crate::messages::agent::AgentStatus;
+use crate::messages::vm::{CreateVMErrorKind, CreateVMReply};
 use crate::types::ObjectMetadata;
 use ahash::{AHashMap, AHashSet};
 use bytesize::ByteSize;
@@ -363,37 +368,19 @@ fn vm_cleanup_unplaces_vm_without_another_discovered_actor() {
 }
 
 #[test]
-fn failed_create_rolls_back_state_without_an_actor() {
-    let vmid = Ulid::from_string("01ARZ3NDEKTSV4RRFFQ69G5FAV").expect("valid ulid");
-    let mut manifests = AHashMap::from([(vmid, test_manifest(1, 1))]);
-    let mut effective_manifests = AHashMap::new();
-    let mut actor_map = AHashMap::new();
-    let mut placements = AHashMap::from([(
-        vmid,
-        vec![VmPlacement {
-            agent_id: super::ActorId::new(1),
-            lifecycle: VmLifecycle::Pending,
-            created_at: Instant::now(),
-            last_confirmed_at: None,
-        }],
-    )]);
-    let mut data_cache = AHashMap::from([(vmid, vec![CachedVMActor { actor_ref: None }])]);
+fn rejected_create_rolls_back_state_it_reserved() {
+    let vmid = Ulid::generate();
+    let agent = super::ActorId::new_with_peer_id(1, libp2p::PeerId::random());
+    let mut scheduler = empty_scheduler();
+    let reservation = scheduler.reserve_create(vmid, test_manifest(1, 1), agent);
 
-    SchedulerActor::rollback_failed_create(
-        vmid,
-        false,
-        None,
-        &mut actor_map,
-        &mut manifests,
-        &mut effective_manifests,
-        &mut placements,
-        &mut data_cache,
-    );
+    scheduler.rollback_create_reservation(&reservation);
 
-    assert!(!manifests.contains_key(&vmid));
-    assert!(!effective_manifests.contains_key(&vmid));
-    assert!(!placements.contains_key(&vmid));
-    assert!(!data_cache.contains_key(&vmid));
+    assert!(!scheduler.vm_manifests.contains_key(&vmid));
+    assert!(!scheduler.vm_effective_manifests.contains_key(&vmid));
+    assert!(!scheduler.vm_placements.contains_key(&vmid));
+    assert!(!scheduler.vm_data_cache.contains_key(&vmid));
+    assert!(!scheduler.vm_tombstones.contains_key(&vmid));
 }
 
 fn assert_admission_error(
@@ -411,20 +398,6 @@ fn assert_admission_error(
     );
 }
 
-fn reject_create(scheduler: &mut SchedulerActor, vmid: Ulid, agent: super::ActorId) {
-    scheduler.record_create_dispatch(vmid, agent, CreateDispatchOutcome::Rejected);
-    SchedulerActor::rollback_failed_create(
-        vmid,
-        false,
-        None,
-        &mut scheduler.vm_actorid_ulid_map,
-        &mut scheduler.vm_manifests,
-        &mut scheduler.vm_effective_manifests,
-        &mut scheduler.vm_placements,
-        &mut scheduler.vm_data_cache,
-    );
-}
-
 #[test]
 fn settled_failed_create_cleanup_allows_corrected_recreate() {
     let vmid = Ulid::generate();
@@ -432,11 +405,15 @@ fn settled_failed_create_cleanup_allows_corrected_recreate() {
     let rejected = test_manifest(1, 1);
     let corrected = test_manifest(2, 1);
     let mut scheduler = empty_scheduler();
-    scheduler.reserve_create(vmid, rejected.clone(), agent);
+    let reservation = scheduler.reserve_create(vmid, rejected.clone(), agent);
     assert_admission_error(&scheduler, vmid, &corrected, "conflicting");
 
-    reject_create(&mut scheduler, vmid, agent);
-    scheduler.settle_failed_create_cleanup(vmid, super::VmDeleteOwner::agent(agent), true);
+    scheduler.apply_rejected_create(
+        &reservation,
+        RejectedCreateSettlement::RollbackAndAwaitCleanup {
+            cleanup_confirmed: true,
+        },
+    );
 
     assert!(!scheduler.vm_delete_targets.contains_key(&vmid));
     assert!(!scheduler.vm_tombstones.contains_key(&vmid));
@@ -451,10 +428,14 @@ fn uncertain_failed_create_cleanup_retains_owner_and_blocks_recreate() {
     let agent = super::ActorId::new_with_peer_id(1, libp2p::PeerId::random());
     let owner = super::VmDeleteOwner::agent(agent);
     let mut scheduler = empty_scheduler();
-    scheduler.reserve_create(vmid, test_manifest(1, 1), agent);
+    let reservation = scheduler.reserve_create(vmid, test_manifest(1, 1), agent);
 
-    reject_create(&mut scheduler, vmid, agent);
-    scheduler.settle_failed_create_cleanup(vmid, owner, false);
+    scheduler.apply_rejected_create(
+        &reservation,
+        RejectedCreateSettlement::RollbackAndAwaitCleanup {
+            cleanup_confirmed: false,
+        },
+    );
 
     assert!(!scheduler.vm_delete_targets[&vmid][&owner].confirmed);
     assert_eq!(
@@ -465,43 +446,14 @@ fn uncertain_failed_create_cleanup_retains_owner_and_blocks_recreate() {
 }
 
 #[test]
-fn failed_dispatch_does_not_leave_a_delete_owner() {
-    let vmid = Ulid::generate();
-    let agent = super::ActorId::new_with_peer_id(1, libp2p::PeerId::random());
-    let mut scheduler = empty_scheduler();
-    scheduler.vm_manifests.insert(vmid, test_manifest(1, 1));
-
-    scheduler.reserve_pending_placement(vmid, agent);
-    scheduler.settle_reconcile_dispatch(vmid, agent, false);
-    assert!(!scheduler.vm_delete_targets.contains_key(&vmid));
-    assert!(scheduler.vm_placements[&vmid].is_empty());
-    assert!(!scheduler.vm_data_cache.contains_key(&vmid));
-
-    scheduler.reserve_create(vmid, test_manifest(1, 1), agent);
-    scheduler.record_create_dispatch(vmid, agent, CreateDispatchOutcome::Rejected);
-    assert!(!scheduler.vm_delete_targets.contains_key(&vmid));
-}
-
-#[test]
 fn accepted_or_possibly_accepted_dispatch_records_an_owner() {
     let owner_peer = libp2p::PeerId::random();
     let agent = super::ActorId::new_with_peer_id(1, owner_peer);
     let mut scheduler = empty_scheduler();
 
-    let reconciled = Ulid::generate();
-    scheduler
-        .vm_manifests
-        .insert(reconciled, test_manifest(1, 1));
-    scheduler.reserve_pending_placement(reconciled, agent);
-    scheduler.settle_reconcile_dispatch(reconciled, agent, true);
-    assert!(
-        scheduler.vm_delete_targets[&reconciled]
-            .contains_key(&super::VmDeleteOwner::Peer(owner_peer))
-    );
-
     let timed_out = Ulid::generate();
     scheduler.record_create_dispatch(timed_out, agent, CreateDispatchOutcome::OutcomeUnknown);
-    assert!(scheduler.vm_delete_targets.contains_key(&timed_out));
+    assert!(scheduler.vm_delete_targets[&timed_out].contains_key(&VmDeleteOwner::Peer(owner_peer)));
 
     let accepted = Ulid::generate();
     let vm_actor = super::ActorId::new_with_peer_id(2, owner_peer);
@@ -679,29 +631,6 @@ fn accepted_create_actor_id_confirms_idempotent_retry() {
     scheduler.vm_actorid_ulid_map.insert(actor_id, vmid);
 
     assert!(scheduler.create_is_confirmed(vmid));
-}
-
-#[test]
-fn failed_create_keeps_state_if_actor_exists() {
-    let vmid = Ulid::from_string("01ARZ3NDEKTSV4RRFFQ69G5FAV").expect("valid ulid");
-    let mut manifests = AHashMap::from([(vmid, test_manifest(1, 1))]);
-    let mut effective_manifests = AHashMap::new();
-    let mut actor_map = AHashMap::new();
-    let mut placements = AHashMap::new();
-    let mut data_cache = AHashMap::new();
-
-    SchedulerActor::rollback_failed_create(
-        vmid,
-        true,
-        None,
-        &mut actor_map,
-        &mut manifests,
-        &mut effective_manifests,
-        &mut placements,
-        &mut data_cache,
-    );
-
-    assert!(manifests.contains_key(&vmid));
 }
 
 #[test]
@@ -1113,4 +1042,413 @@ fn evaluates_required_preferred_and_capacity_rules() {
     assert!(has_capacity(8, 2, 2, 16, 12, 4));
     assert!(!has_capacity(8, 7, 2, 16, 4, 4));
     assert!(!has_capacity(8, 2, 2, 16, 13, 4));
+}
+
+fn peer_agent(id: u64) -> super::ActorId {
+    super::ActorId::new_with_peer_id(id, libp2p::PeerId::random())
+}
+
+#[test]
+fn rejection_kinds_pick_lookup_cleanup_and_settlement() {
+    let vm = peer_agent(9);
+    let nothing = Some(CreateVMErrorKind::NothingStarted);
+    let conflict = Some(CreateVMErrorKind::ConflictsWithExistingVm);
+    let startup = Some(CreateVMErrorKind::StartupFailed);
+
+    for kind in [nothing, conflict] {
+        assert!(!rejected_create_needs_lookup(kind));
+        for lookup in [VmLookup::Found(vm), VmLookup::Missing, VmLookup::Failed] {
+            assert!(!rejected_create_sends_cleanup(kind, lookup));
+            assert_eq!(
+                rejected_create_settlement(kind, lookup, Some(true)),
+                RejectedCreateSettlement::RollbackReservation
+            );
+        }
+    }
+
+    assert!(rejected_create_needs_lookup(startup));
+    assert!(rejected_create_sends_cleanup(startup, VmLookup::Missing));
+    assert!(!rejected_create_sends_cleanup(startup, VmLookup::Failed));
+    assert!(!rejected_create_sends_cleanup(startup, VmLookup::Found(vm)));
+    assert_eq!(
+        rejected_create_settlement(startup, VmLookup::Missing, Some(true)),
+        RejectedCreateSettlement::RollbackAndAwaitCleanup {
+            cleanup_confirmed: true
+        }
+    );
+    assert_eq!(
+        rejected_create_settlement(startup, VmLookup::Found(vm), None),
+        RejectedCreateSettlement::KeepVmOwner(vm)
+    );
+    assert_eq!(
+        rejected_create_settlement(startup, VmLookup::Failed, None),
+        RejectedCreateSettlement::KeepAgentOwner
+    );
+
+    assert!(rejected_create_needs_lookup(None));
+    for lookup in [VmLookup::Found(vm), VmLookup::Missing, VmLookup::Failed] {
+        assert!(!rejected_create_sends_cleanup(None, lookup));
+    }
+    assert_eq!(
+        rejected_create_settlement(None, VmLookup::Missing, None),
+        RejectedCreateSettlement::RollbackAndAwaitCleanup {
+            cleanup_confirmed: false
+        }
+    );
+    assert_eq!(
+        rejected_create_settlement(None, VmLookup::Failed, None),
+        RejectedCreateSettlement::KeepAgentOwner
+    );
+}
+
+#[test]
+fn nothing_started_rejection_only_undoes_the_reservation() {
+    let vmid = Ulid::generate();
+    let agent = peer_agent(1);
+    let mut scheduler = empty_scheduler();
+    let reservation = scheduler.reserve_create(vmid, test_manifest(1, 1), agent);
+
+    let result = scheduler.settle_create_attempt(
+        &reservation,
+        CreateAttempt::Rejected {
+            error: "invalid manifest".to_owned(),
+            settlement: rejected_create_settlement(
+                Some(CreateVMErrorKind::NothingStarted),
+                VmLookup::Missing,
+                None,
+            ),
+        },
+    );
+
+    let error = result.expect_err("create should fail");
+    assert!(error.to_string().contains("agent failed to create VM"));
+    assert!(!scheduler.vm_delete_targets.contains_key(&vmid));
+    assert!(!scheduler.vm_tombstones.contains_key(&vmid));
+    assert!(!scheduler.vm_manifests.contains_key(&vmid));
+    assert!(!scheduler.vm_placements.contains_key(&vmid));
+    assert!(matches!(
+        scheduler.admit_create(vmid, &test_manifest(2, 1)),
+        Ok(None)
+    ));
+}
+
+#[test]
+fn conflict_rejection_leaves_the_existing_vm_alone() {
+    let vmid = Ulid::generate();
+    let existing_agent = peer_agent(1);
+    let existing_vm_actor = peer_agent(2);
+    let target_agent = peer_agent(3);
+    let existing_owner = VmDeleteOwner::agent(existing_agent);
+    let mut scheduler = empty_scheduler();
+    scheduler
+        .vm_placements
+        .insert(vmid, vec![running_placement(existing_agent)]);
+    scheduler
+        .vm_actorid_ulid_map
+        .insert(existing_vm_actor, vmid);
+    scheduler
+        .vm_data_cache
+        .insert(vmid, vec![CachedVMActor { actor_ref: None }]);
+    scheduler
+        .agent_vm_index
+        .insert(existing_agent, AHashSet::from([vmid]));
+    scheduler.remember_vm_delete_owner(vmid, existing_owner);
+
+    let reservation = scheduler.reserve_create(vmid, test_manifest(1, 1), target_agent);
+    scheduler.apply_rejected_create(
+        &reservation,
+        rejected_create_settlement(
+            Some(CreateVMErrorKind::ConflictsWithExistingVm),
+            VmLookup::Missing,
+            None,
+        ),
+    );
+
+    assert_eq!(scheduler.vm_placements[&vmid].len(), 1);
+    assert_eq!(scheduler.vm_placements[&vmid][0].agent_id, existing_agent);
+    assert_eq!(scheduler.vm_actorid_ulid_map[&existing_vm_actor], vmid);
+    assert_eq!(scheduler.vm_data_cache[&vmid].len(), 1);
+    assert!(scheduler.agent_vm_index[&existing_agent].contains(&vmid));
+    let targets = &scheduler.vm_delete_targets[&vmid];
+    assert_eq!(targets.len(), 1);
+    assert!(targets.contains_key(&existing_owner));
+    assert!(!targets.contains_key(&VmDeleteOwner::agent(target_agent)));
+    assert!(!scheduler.vm_tombstones.contains_key(&vmid));
+}
+
+#[test]
+fn conflict_rejection_restores_a_finished_delete_tombstone() {
+    let vmid = Ulid::generate();
+    let mut scheduler = empty_scheduler();
+    scheduler.vm_tombstones.insert(vmid, VmTombstone::Deleted);
+
+    let reservation = scheduler.reserve_create(vmid, test_manifest(1, 1), peer_agent(1));
+    assert!(!scheduler.vm_tombstones.contains_key(&vmid));
+    scheduler.apply_rejected_create(&reservation, RejectedCreateSettlement::RollbackReservation);
+
+    assert_eq!(
+        scheduler.vm_tombstones.get(&vmid),
+        Some(&VmTombstone::Deleted)
+    );
+    assert!(!scheduler.vm_manifests.contains_key(&vmid));
+}
+
+#[test]
+fn startup_failure_with_unconfirmed_cleanup_blocks_recreate() {
+    let vmid = Ulid::generate();
+    let agent = peer_agent(1);
+    let mut scheduler = empty_scheduler();
+    let reservation = scheduler.reserve_create(vmid, test_manifest(1, 1), agent);
+
+    scheduler.apply_rejected_create(
+        &reservation,
+        rejected_create_settlement(
+            Some(CreateVMErrorKind::StartupFailed),
+            VmLookup::Missing,
+            Some(false),
+        ),
+    );
+
+    assert!(!scheduler.vm_placements.contains_key(&vmid));
+    assert!(!scheduler.vm_delete_targets[&vmid][&VmDeleteOwner::agent(agent)].confirmed);
+    assert_admission_error(&scheduler, vmid, &test_manifest(1, 1), "cleanup is pending");
+}
+
+#[test]
+fn untyped_rejection_without_a_vm_actor_waits_for_cleanup_instead_of_deleting() {
+    let vmid = Ulid::generate();
+    let agent = peer_agent(1);
+    let mut scheduler = empty_scheduler();
+    let reservation = scheduler.reserve_create(vmid, test_manifest(1, 1), agent);
+
+    scheduler.apply_rejected_create(
+        &reservation,
+        rejected_create_settlement(None, VmLookup::Missing, None),
+    );
+
+    assert!(scheduler.vm_delete_targets[&vmid].contains_key(&VmDeleteOwner::agent(agent)));
+    assert_eq!(
+        scheduler.vm_tombstones.get(&vmid),
+        Some(&VmTombstone::DeleteCleanupPending)
+    );
+}
+
+#[test]
+fn rejection_with_a_failed_lookup_keeps_the_reservation_and_agent_owner() {
+    let vmid = Ulid::generate();
+    let agent = peer_agent(1);
+    let mut scheduler = empty_scheduler();
+    let reservation = scheduler.reserve_create(vmid, test_manifest(1, 1), agent);
+
+    scheduler.apply_rejected_create(
+        &reservation,
+        rejected_create_settlement(
+            Some(CreateVMErrorKind::StartupFailed),
+            VmLookup::Failed,
+            None,
+        ),
+    );
+
+    assert!(scheduler.vm_manifests.contains_key(&vmid));
+    assert_eq!(scheduler.vm_placements[&vmid].len(), 1);
+    assert!(scheduler.vm_delete_targets[&vmid].contains_key(&VmDeleteOwner::agent(agent)));
+}
+
+#[test]
+fn reconcile_rejection_keeps_vm_intent_for_the_next_pass() {
+    let vmid = Ulid::generate();
+    let agent = peer_agent(1);
+    let mut scheduler = empty_scheduler();
+    scheduler.vm_manifests.insert(vmid, test_manifest(1, 1));
+    let reservation = scheduler.reserve_create(vmid, test_manifest(1, 1), agent);
+
+    let result = scheduler.settle_create_attempt(
+        &reservation,
+        CreateAttempt::Rejected {
+            error: "out of CIDs".to_owned(),
+            settlement: RejectedCreateSettlement::RollbackReservation,
+        },
+    );
+
+    let error = result.expect_err("create should fail");
+    assert!(error.to_string().contains("agent failed to create VM"));
+    assert!(scheduler.vm_manifests.contains_key(&vmid));
+    assert!(scheduler.vm_placements[&vmid].is_empty());
+    assert!(!scheduler.vm_data_cache.contains_key(&vmid));
+    assert!(!scheduler.vm_delete_targets.contains_key(&vmid));
+}
+
+#[test]
+fn reconcile_create_outcomes_settle_like_explicit_creates() {
+    let agent = peer_agent(1);
+    let mut scheduler = empty_scheduler();
+
+    let timed_out = Ulid::generate();
+    scheduler
+        .vm_manifests
+        .insert(timed_out, test_manifest(1, 1));
+    let reservation = scheduler.reserve_create(timed_out, test_manifest(1, 1), agent);
+    let result = scheduler.settle_create_attempt(
+        &reservation,
+        CreateAttempt::OutcomeUnknown("request timed out".to_owned()),
+    );
+    let error = result.expect_err("create should fail");
+    assert!(error.to_string().contains("request timed out"));
+    assert_eq!(scheduler.vm_placements[&timed_out].len(), 1);
+    assert!(scheduler.vm_delete_targets[&timed_out].contains_key(&VmDeleteOwner::agent(agent)));
+
+    let accepted = Ulid::generate();
+    let vm_actor = peer_agent(2);
+    scheduler.vm_manifests.insert(accepted, test_manifest(1, 1));
+    let reservation = scheduler.reserve_create(accepted, test_manifest(1, 1), agent);
+    let result = scheduler.settle_create_attempt(
+        &reservation,
+        CreateAttempt::Accepted(Box::new(CreateVMReply {
+            config: Some(test_manifest(1, 1)),
+            actor_id: Some(vm_actor.to_bytes()),
+            error: None,
+            error_kind: None,
+        })),
+    );
+    result.expect("create should be accepted");
+    assert_eq!(scheduler.vm_actorid_ulid_map[&vm_actor], accepted);
+    assert!(scheduler.vm_effective_manifests.contains_key(&accepted));
+    assert!(scheduler.create_is_confirmed(accepted));
+}
+
+#[test]
+fn reconcile_create_accepted_after_delete_reopens_it_without_intent() {
+    let vmid = Ulid::generate();
+    let agent = peer_agent(1);
+    let vm_actor = peer_agent(2);
+    let mut scheduler = empty_scheduler();
+    scheduler.vm_manifests.insert(vmid, test_manifest(1, 1));
+    let reservation = scheduler.reserve_create(vmid, test_manifest(1, 1), agent);
+    scheduler.begin_vm_delete(vmid);
+    scheduler.vm_delete_targets.remove(&vmid);
+    scheduler.vm_tombstones.insert(vmid, VmTombstone::Deleted);
+
+    let result = scheduler.settle_create_attempt(
+        &reservation,
+        CreateAttempt::Accepted(Box::new(CreateVMReply {
+            config: Some(test_manifest(1, 1)),
+            actor_id: Some(vm_actor.to_bytes()),
+            error: None,
+            error_kind: None,
+        })),
+    );
+
+    result.expect("create should be accepted");
+    assert_eq!(
+        scheduler.vm_tombstones.get(&vmid),
+        Some(&VmTombstone::DeleteCleanupPending)
+    );
+    let targets = &scheduler.vm_delete_targets[&vmid];
+    assert!(targets.contains_key(&VmDeleteOwner::agent(agent)));
+    assert!(targets.contains_key(&VmDeleteOwner::vm(vm_actor)));
+    assert!(!scheduler.vm_manifests.contains_key(&vmid));
+    assert!(!scheduler.vm_effective_manifests.contains_key(&vmid));
+    assert!(!scheduler.vm_actorid_ulid_map.contains_key(&vm_actor));
+}
+
+#[test]
+fn rollback_after_an_interleaved_delete_does_not_resurrect_intent() {
+    let vmid = Ulid::generate();
+    let mut scheduler = empty_scheduler();
+    scheduler.vm_manifests.insert(vmid, test_manifest(1, 1));
+    let reservation = scheduler.reserve_create(vmid, test_manifest(1, 1), peer_agent(1));
+    scheduler.begin_vm_delete(vmid);
+
+    scheduler.rollback_create_reservation(&reservation);
+
+    assert!(!scheduler.vm_manifests.contains_key(&vmid));
+    assert_eq!(
+        scheduler.vm_tombstones.get(&vmid),
+        Some(&VmTombstone::DeleteCleanupPending)
+    );
+}
+
+#[test]
+fn concurrent_delete_results_are_all_recorded() {
+    let vmid = Ulid::generate();
+    let confirmed = VmDeleteOwner::agent(peer_agent(1));
+    let refused = VmDeleteOwner::agent(peer_agent(2));
+    let unreachable = VmDeleteOwner::agent(peer_agent(3));
+    let mut scheduler = empty_scheduler();
+    scheduler.begin_vm_delete(vmid);
+
+    let failures = scheduler.record_delete_results(
+        vmid,
+        vec![
+            OwnerDeleteResult {
+                owner: confirmed,
+                attempt: DeleteAttempt::Confirmed,
+                responded: true,
+            },
+            OwnerDeleteResult {
+                owner: refused,
+                attempt: DeleteAttempt::Failed("teardown failed".to_owned()),
+                responded: true,
+            },
+            OwnerDeleteResult {
+                owner: unreachable,
+                attempt: DeleteAttempt::Failed("request timed out".to_owned()),
+                responded: false,
+            },
+        ],
+    );
+
+    assert_eq!(failures.len(), 2);
+    let targets = &scheduler.vm_delete_targets[&vmid];
+    assert!(targets[&confirmed].confirmed);
+    assert!(!targets[&refused].confirmed);
+    assert!(!targets[&unreachable].confirmed);
+    assert!(scheduler.delete_owner_last_seen.contains_key(&confirmed));
+    assert!(scheduler.delete_owner_last_seen.contains_key(&refused));
+    assert!(!scheduler.delete_owner_last_seen.contains_key(&unreachable));
+    assert!(!scheduler.finish_vm_delete(vmid));
+}
+
+#[test]
+fn deleted_vm_reported_again_reopens_its_delete() {
+    let vmid = Ulid::generate();
+    let agent = VmDeleteOwner::agent(peer_agent(1));
+    let vm_actor = VmDeleteOwner::vm(peer_agent(2));
+    let mut scheduler = empty_scheduler();
+    scheduler.vm_tombstones.insert(vmid, VmTombstone::Deleted);
+    assert!(matches!(
+        scheduler.admit_create(vmid, &test_manifest(1, 1)),
+        Ok(None)
+    ));
+
+    scheduler.track_reported_vm_owner(vmid, agent);
+    scheduler.track_reported_vm_owner(vmid, vm_actor);
+
+    assert_eq!(
+        scheduler.vm_tombstones.get(&vmid),
+        Some(&VmTombstone::DeleteCleanupPending)
+    );
+    let targets = &scheduler.vm_delete_targets[&vmid];
+    assert!(targets.contains_key(&agent));
+    assert!(targets.contains_key(&vm_actor));
+    assert!(!scheduler.vm_manifests.contains_key(&vmid));
+    assert!(!scheduler.vm_placements.contains_key(&vmid));
+    assert_admission_error(&scheduler, vmid, &test_manifest(1, 1), "cleanup is pending");
+    assert!(!scheduler.begin_vm_delete(vmid));
+}
+
+#[test]
+fn stopped_vm_with_known_owners_is_not_reopened() {
+    let vmid = Ulid::generate();
+    let agent = VmDeleteOwner::agent(peer_agent(1));
+    let mut scheduler = empty_scheduler();
+    scheduler.remember_vm_delete_owner(vmid, agent);
+    scheduler.remove_vm_intent(vmid);
+
+    scheduler.track_reported_vm_owner(vmid, agent);
+
+    assert_eq!(
+        scheduler.vm_tombstones.get(&vmid),
+        Some(&VmTombstone::Deleted)
+    );
 }

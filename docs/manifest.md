@@ -78,8 +78,9 @@ non-zero vCPUs and memory, and satisfy these relationships:
   their strictness, and `inverse` negates a rule's result. `lt` and `gt` comparisons require exactly one
   finite numeric value.
 - Every network must have a non-empty, non-whitespace ID.
-- Cloud-init must provide non-empty user-data and meta-data together, and
-  vendor-data, if present, must not be empty. Keep the snippets well under
+- Cloud-init must provide non-empty user-data and meta-data together,
+  meta-data must declare an `instance-id`, and vendor-data, if present, must
+  not be empty. Keep the snippets well under
   1 MiB, the actor request limit for the whole manifest.
 - An explicit vsock guest CID must be between 3 and 4294967294.
 

@@ -10,13 +10,14 @@ use tracing::{trace, warn};
 use crate::actors::agent_actor::AgentActor;
 use crate::ch_driver::actor::VMActor;
 use crate::messages::agent::{AgentStatusUpdate, GetAgentStatus, apply_status_update};
-use crate::messages::vm::{GetVMHeartbeat, GetVMInfo};
+use crate::messages::vm::{CreateVM, GetVMHeartbeat, GetVMInfo};
 use crate::utils::actor_names::{AGENT, VM};
 
+use super::handlers::attempt_create;
 use super::{
     AgentActorDiscovered, AgentUpdated, AgentUpdaterStopped, CachedActorKind, CachedAgentActor,
-    CachedVMActor, ReconcileVmPlacements, SchedulerActor, VmActorDiscovered, VmDeleteOwner,
-    VmTombstone, VmUpdated, VmUpdaterStopped,
+    CachedVMActor, ReconcileCreateFinished, ReconcileVmPlacements, SchedulerActor,
+    VmActorDiscovered, VmDeleteOwner, VmUpdated, VmUpdaterStopped,
 };
 
 impl SchedulerActor {
@@ -261,11 +262,7 @@ impl Message<VmUpdated> for SchedulerActor {
 
     async fn handle(&mut self, msg: VmUpdated, _ctx: &mut Context<Self, Self::Reply>) {
         let vmid = msg.data.vmid;
-        if self.vm_tombstones.get(&vmid) != Some(&VmTombstone::Deleted)
-            || self.vm_delete_targets.contains_key(&vmid)
-        {
-            self.remember_vm_delete_owner(vmid, VmDeleteOwner::vm(msg.actor_ref.id()));
-        }
+        self.track_reported_vm_owner(vmid, VmDeleteOwner::vm(msg.actor_ref.id()));
         if self.vm_tombstones.contains_key(&vmid) {
             return;
         }
@@ -329,11 +326,7 @@ impl Message<AgentUpdated> for SchedulerActor {
         if let Some(observed) = observed {
             self.remember_agent_ref(&msg.actor_ref);
             for vmid in observed {
-                if self.vm_tombstones.get(vmid) != Some(&VmTombstone::Deleted)
-                    || self.vm_delete_targets.contains_key(vmid)
-                {
-                    self.remember_vm_delete_owner(*vmid, VmDeleteOwner::agent(msg.actor_id));
-                }
+                self.track_reported_vm_owner(*vmid, VmDeleteOwner::agent(msg.actor_id));
             }
         }
         let Some(cached) = self.agent_data_cache.get_mut(&msg.actor_id) else {
@@ -419,7 +412,7 @@ impl Message<AgentUpdaterStopped> for SchedulerActor {
 impl Message<ReconcileVmPlacements> for SchedulerActor {
     type Reply = ();
 
-    async fn handle(&mut self, _msg: ReconcileVmPlacements, _ctx: &mut Context<Self, Self::Reply>) {
+    async fn handle(&mut self, _msg: ReconcileVmPlacements, ctx: &mut Context<Self, Self::Reply>) {
         Self::cleanup_unresolved_vm_cache(&mut self.vm_placements, &mut self.vm_data_cache);
         self.invalidate_pending_resources();
         self.forget_departed_delete_owners(Instant::now());
@@ -436,19 +429,41 @@ impl Message<ReconcileVmPlacements> for SchedulerActor {
             .collect();
 
         for (vmid, config) in unplaced_vms {
-            let request = crate::messages::vm::CreateVM { vmid, config };
+            let request = CreateVM { vmid, config };
             match self.schedule_agent(&request) {
                 Ok(agent) => {
                     self.remember_agent_ref(&agent);
-                    self.reserve_pending_placement(vmid, agent.id());
-                    let dispatched = agent.tell(&request).send();
-                    if let Err(error) = &dispatched {
-                        warn!(?error, %vmid, "failed to recreate unplaced VM");
-                    }
-                    self.settle_reconcile_dispatch(vmid, agent.id(), dispatched.is_ok());
+                    let reservation = self.reserve_create(vmid, request.config.clone(), agent.id());
+                    let scheduler = ctx.actor_ref().clone();
+                    tokio::spawn(async move {
+                        let attempt = attempt_create(&agent, &request).await;
+                        let finished = ReconcileCreateFinished {
+                            reservation,
+                            attempt,
+                        };
+                        if let Err(error) = scheduler.tell(finished).send().await {
+                            warn!(?error, %vmid, "could not report a reconcile create result");
+                        }
+                    });
                 }
                 Err(error) => trace!(?error, %vmid, "no eligible agent to recreate VM"),
             }
+        }
+    }
+}
+
+/// Settles a reconcile-dispatched create the same way an explicit create is settled.
+impl Message<ReconcileCreateFinished> for SchedulerActor {
+    type Reply = ();
+
+    async fn handle(
+        &mut self,
+        msg: ReconcileCreateFinished,
+        _ctx: &mut Context<Self, Self::Reply>,
+    ) {
+        let vmid = msg.reservation.vmid;
+        if let Err(error) = self.settle_create_attempt(&msg.reservation, msg.attempt) {
+            warn!(?error, %vmid, "failed to recreate unplaced VM");
         }
     }
 }

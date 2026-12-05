@@ -13,10 +13,12 @@ except `pi-vm` builds an ISO9660 image.
 
 The guest image needs cloud-init with the NoCloud datasource enabled, and a
 kernel that can see the seed disk. Odorobo doesn't validate or rewrite the
-YAML, generate a `network-config`, or run a metadata service. Give `meta_data`
-a stable `instance-id`: cloud-init applies user-data once per instance, so
-editing the manifest won't re-run it. The seed disk doesn't depend on DMI
-serial numbers, so it works with any firmware.
+YAML, generate a `network-config`, or run a metadata service. `meta_data` must
+declare an `instance-id`, either as a top-level YAML key or a JSON key, and the
+manifest is rejected otherwise. Keep it stable: cloud-init applies user-data
+once per instance, so editing the manifest won't re-run it. VMs with cloud-init
+also get `ds=nocloud` as their SMBIOS serial number. The seed disk itself
+doesn't depend on it, so it works with any firmware.
 
 The seed image is private on the host, but guest root can read it and host
 administrators can read the runtime directory. Prefer short-lived credentials
@@ -85,6 +87,20 @@ process exited and finished node-local cleanup. If an owner is unreachable, the
 delete stays pending until it comes back. The scheduler remembers owners
 through discovery-cache eviction but not across its own restarts, so keep node
 identities stable when recovering agents.
+
+An owner that never confirmed and has been gone from discovery for 5 minutes
+is dropped from the pending delete with a warning, since it might still be
+running the VM. If an agent later reports a VM whose delete already finished,
+the delete is reopened and `CreateVM` for that ID stays blocked until another
+delete succeeds.
+
+Agents run VM startup, teardown and migration receive in the background, so
+status polls keep working during slow storage attaches or guest shutdowns. A
+second create or delete for a VM that's mid-operation waits for the same
+result, and anything else for that VM gets an "operation in progress" error.
+
+Agents and the scheduler exchange messages with no version negotiation, so
+upgrade every node in a cluster together.
 
 Storage teardown only releases what Odorobo acquired. Shared mappings are
 reference-counted within the agent, and mappings that already existed are

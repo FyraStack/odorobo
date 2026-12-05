@@ -8,7 +8,7 @@ use stable_eyre::{
     eyre::{Context, eyre},
 };
 use std::{
-    env, fs,
+    env,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -294,7 +294,7 @@ impl VMInstance {
         let runtime_dir = Self::runtime_dir_for(id);
         let ch_socket_path = runtime_dir.join(SOCKET_FILE_NAME);
         info!(?ch_socket_path, "Spawning VM");
-        fs::create_dir_all(&runtime_dir)?;
+        tokio::fs::create_dir_all(&runtime_dir).await?;
         let ch_process = tokio::process::Command::new("cloud-hypervisor")
             .arg("--api-socket")
             .arg(&ch_socket_path)
@@ -418,15 +418,27 @@ impl VMInstance {
 
     pub async fn destroy(&mut self) -> Result<()> {
         let stop_result = self.stop().await;
-        if let Some(mut child) = self.child_process.take() {
+        let exit_confirmed = if let Some(mut child) = self.child_process.take() {
             trace!("VMM stopped... checking child process");
             _ = child.start_kill();
             child.wait().await.map_err(UnconfirmedProcessExit)?;
-        }
+            true
+        } else {
+            false
+        };
 
-        let cleanup_result = self.cleanup_after_stop().await;
-        stop_result?;
-        cleanup_result
+        self.cleanup_after_stop().await?;
+        match stop_result {
+            Err(stop_error) if exit_confirmed => {
+                warn!(
+                    vm_id = self.vm_id(),
+                    ?stop_error,
+                    "graceful VM stop reported an error, but the VMM exited and cleanup succeeded"
+                );
+                Ok(())
+            }
+            result => result,
+        }
     }
 
     pub async fn cleanup_after_stop(&mut self) -> Result<()> {
@@ -453,7 +465,7 @@ impl VMInstance {
         self.transformer
             .teardown(self.vm_id(), &mut vm_config)
             .await?;
-        remove_runtime_directory(runtime_dir, self.vm_id())?;
+        remove_runtime_directory(runtime_dir, self.vm_id()).await?;
         self.vm_config = None;
         Ok(())
     }
@@ -554,7 +566,7 @@ async fn ping_api_socket(socket: &Path) -> Option<VmmPingResponse> {
 
 async fn claim_runtime_dir_at(runtime_dir: &Path) -> Result<()> {
     let ch_socket_path = runtime_dir.join(SOCKET_FILE_NAME);
-    if ch_socket_path.try_exists()?
+    if tokio::fs::try_exists(&ch_socket_path).await?
         && let Some(ping) = ping_api_socket(&ch_socket_path).await
     {
         return Err(Report::new(ApiSocketOwnedByAnotherVmm {
@@ -567,7 +579,7 @@ async fn claim_runtime_dir_at(runtime_dir: &Path) -> Result<()> {
         CONSOLE_SOCKET_FILE_NAME,
         VSOCK_SOCKET_FILE_NAME,
     ] {
-        match fs::remove_file(runtime_dir.join(socket)) {
+        match tokio::fs::remove_file(runtime_dir.join(socket)).await {
             Ok(()) => debug!(?runtime_dir, socket, "removed stale VM socket"),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
@@ -581,8 +593,8 @@ async fn claim_runtime_dir_at(runtime_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn remove_runtime_directory(runtime_dir: &Path, vmid: &str) -> Result<()> {
-    match fs::remove_dir_all(runtime_dir) {
+async fn remove_runtime_directory(runtime_dir: &Path, vmid: &str) -> Result<()> {
+    match tokio::fs::remove_dir_all(runtime_dir).await {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error).wrap_err(eyre!("Failed to remove runtime directory for {vmid}")),
@@ -914,8 +926,8 @@ mod tests {
         assert!(format!("{error:#}").contains('3'));
     }
 
-    #[test]
-    fn runtime_cleanup_removes_cloud_init_seed_artifacts() {
+    #[tokio::test]
+    async fn runtime_cleanup_removes_cloud_init_seed_artifacts() {
         let runtime_dir =
             std::env::temp_dir().join(format!("odorobo-runtime-cleanup-{}", Ulid::generate()));
         let cloud_init = CloudInit {
@@ -926,7 +938,9 @@ mod tests {
         let seed_path = create_seed_image(&runtime_dir, &cloud_init).expect("seed image created");
         assert!(seed_path.exists());
 
-        remove_runtime_directory(&runtime_dir, "cleanup-test").expect("runtime data removed");
+        remove_runtime_directory(&runtime_dir, "cleanup-test")
+            .await
+            .expect("runtime data removed");
         assert!(!runtime_dir.exists());
     }
 }

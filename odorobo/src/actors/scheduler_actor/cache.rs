@@ -14,8 +14,8 @@ use crate::manifest::{VmManifest, same_create_intent};
 use crate::messages::vm::CreateVMReply;
 
 use super::{
-    CachedVMActor, CreateDispatchOutcome, DeleteAttempt, SchedulerActor, VmDeleteOwner,
-    VmDeleteTarget, VmLifecycle, VmPlacement, VmTombstone,
+    CachedVMActor, CreateDispatchOutcome, CreateReservation, DeleteAttempt, SchedulerActor,
+    VmDeleteOwner, VmDeleteTarget, VmLifecycle, VmPlacement, VmTombstone,
 };
 
 // Pending creates are given time to appear in an agent status update.
@@ -177,6 +177,17 @@ impl SchedulerActor {
         }
     }
 
+    pub(super) fn track_reported_vm_owner(&mut self, vmid: Ulid, owner: VmDeleteOwner) {
+        let delete_finished = self.vm_tombstones.get(&vmid) == Some(&VmTombstone::Deleted)
+            && !self.vm_delete_targets.contains_key(&vmid);
+        if delete_finished {
+            warn!(vm_id = %vmid, ?owner, "deleted VM was reported again, reopening its delete");
+            self.vm_tombstones
+                .insert(vmid, VmTombstone::DeleteCleanupPending);
+        }
+        self.remember_vm_delete_owner(vmid, owner);
+    }
+
     pub(super) fn remember_agent_ref(&mut self, agent: &RemoteActorRef<AgentActor>) {
         let owner = VmDeleteOwner::agent(agent.id());
         if self
@@ -288,30 +299,81 @@ impl SchedulerActor {
             config: Some(effective.unwrap_or(existing).clone()),
             actor_id,
             error: None,
+            error_kind: None,
         }))
     }
 
-    pub(super) fn reserve_pending_placement(&mut self, vmid: Ulid, agent_id: ActorId) {
+    pub(super) fn reserve_create(
+        &mut self,
+        vmid: Ulid,
+        config: VmManifest,
+        agent_id: ActorId,
+    ) -> CreateReservation {
+        let reserved_at = Instant::now();
+        let previous_tombstone = self.vm_tombstones.remove(&vmid);
+        let previous_manifest = self.vm_manifests.insert(vmid, config);
         self.vm_placements
             .entry(vmid)
             .or_default()
             .push(VmPlacement {
                 agent_id,
                 lifecycle: VmLifecycle::Pending,
-                created_at: Instant::now(),
+                created_at: reserved_at,
                 last_confirmed_at: None,
             });
         self.vm_data_cache
             .entry(vmid)
             .or_default()
             .push(CachedVMActor { actor_ref: None });
+        self.invalidate_pending_resources();
+        CreateReservation {
+            vmid,
+            agent_id,
+            reserved_at,
+            previous_manifest,
+            previous_tombstone,
+        }
     }
 
-    pub(super) fn reserve_create(&mut self, vmid: Ulid, config: VmManifest, agent_id: ActorId) {
-        self.vm_tombstones.remove(&vmid);
-        self.vm_manifests.insert(vmid, config);
-        self.reserve_pending_placement(vmid, agent_id);
+    pub(super) fn rollback_create_reservation(&mut self, reservation: &CreateReservation) {
+        let vmid = reservation.vmid;
+        let removed_placement = self.vm_placements.get_mut(&vmid).is_some_and(|entries| {
+            let reserved = entries.iter().position(|entry| {
+                entry.agent_id == reservation.agent_id
+                    && entry.lifecycle == VmLifecycle::Pending
+                    && entry.created_at == reservation.reserved_at
+            });
+            if let Some(index) = reserved {
+                entries.remove(index);
+                Self::shrink_non_migrating_entries(entries);
+            }
+            reserved.is_some()
+        });
+        if removed_placement && let Some(entries) = self.vm_data_cache.get_mut(&vmid) {
+            if let Some(index) = entries.iter().position(|entry| entry.actor_ref.is_none()) {
+                entries.remove(index);
+            }
+            if entries.is_empty() {
+                self.vm_data_cache.remove(&vmid);
+            }
+        }
         self.invalidate_pending_resources();
+
+        // a delete that landed while the create was in flight owns this VM's state now
+        if self.vm_tombstones.contains_key(&vmid) {
+            return;
+        }
+        if let Some(manifest) = &reservation.previous_manifest {
+            self.vm_manifests.insert(vmid, manifest.clone());
+        } else {
+            self.vm_manifests.remove(&vmid);
+            if self.vm_placements.get(&vmid).is_some_and(Vec::is_empty) {
+                self.vm_placements.remove(&vmid);
+            }
+        }
+        if let Some(tombstone) = reservation.previous_tombstone {
+            self.vm_tombstones.insert(vmid, tombstone);
+        }
     }
 
     pub(super) fn record_create_dispatch(
@@ -330,25 +392,9 @@ impl SchedulerActor {
             }
             // the agent might've created it and only the reply got lost, so keep it as a possible owner
             CreateDispatchOutcome::OutcomeUnknown => {
-                self.remember_vm_delete_owner(vmid, VmDeleteOwner::agent(agent_id));
+                self.track_reported_vm_owner(vmid, VmDeleteOwner::agent(agent_id));
             }
-            CreateDispatchOutcome::Rejected => {}
         }
-    }
-
-    pub(super) fn settle_reconcile_dispatch(
-        &mut self,
-        vmid: Ulid,
-        agent_id: ActorId,
-        dispatched: bool,
-    ) {
-        if dispatched {
-            self.record_create_dispatch(vmid, agent_id, CreateDispatchOutcome::OutcomeUnknown);
-        } else {
-            self.vm_placements.insert(vmid, Vec::new());
-            self.vm_data_cache.remove(&vmid);
-        }
-        self.invalidate_pending_resources();
     }
 
     pub(super) fn settle_failed_create_cleanup(
@@ -513,34 +559,6 @@ impl SchedulerActor {
         for (vmid, entries) in placements.iter_mut() {
             entries.retain(|entry| entry.agent_id != agent_id || reachable_vmids.contains(vmid));
             Self::shrink_non_migrating_entries(entries);
-        }
-    }
-
-    /// Rolls back optimistic create state only when no VM actor was created.
-    ///
-    /// An actor may exist even if the create request failed or its reply was lost;
-    /// retaining the state in that case lets normal discovery reconcile it.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "updates correlated scheduler caches atomically"
-    )]
-    pub(super) fn rollback_failed_create(
-        vmid: Ulid,
-        actor_exists: bool,
-        actor_id: Option<ActorId>,
-        actor_map: &mut AHashMap<ActorId, Ulid>,
-        manifests: &mut AHashMap<Ulid, VmManifest>,
-        effective_manifests: &mut AHashMap<Ulid, VmManifest>,
-        placements: &mut AHashMap<Ulid, Vec<VmPlacement>>,
-        data_cache: &mut AHashMap<Ulid, Vec<CachedVMActor>>,
-    ) {
-        if !actor_exists {
-            if let Some(actor_id) = actor_id
-                && actor_map.get(&actor_id) == Some(&vmid)
-            {
-                actor_map.remove(&actor_id);
-            }
-            Self::remove_vm_state(vmid, manifests, effective_manifests, placements, data_cache);
         }
     }
 

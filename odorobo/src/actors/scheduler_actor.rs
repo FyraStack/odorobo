@@ -34,7 +34,7 @@ use crate::actors::agent_actor::AgentActor;
 use crate::ch_driver::actor::VMActor;
 use crate::manifest::VmManifest;
 use crate::messages::agent::{AgentStatus, AgentStatusUpdate};
-use crate::messages::vm::GetVMInfoReply;
+use crate::messages::vm::{CreateVMReply, GetVMInfoReply};
 
 /// Internal discovery event that starts VM polling for a newly found actor.
 #[derive(Debug)]
@@ -85,6 +85,12 @@ struct AgentUpdaterStopped {
 /// Periodic maintenance trigger for expiring unresolved VM placements.
 #[derive(Debug)]
 struct ReconcileVmPlacements;
+
+#[derive(Debug)]
+struct ReconcileCreateFinished {
+    reservation: CreateReservation,
+    attempt: CreateAttempt,
+}
 
 /// The latest scheduler-approved status snapshot for an agent.
 ///
@@ -173,13 +179,53 @@ struct VmDeleteTarget {
 enum CreateDispatchOutcome {
     Accepted { vm_actor: Option<ActorId> },
     OutcomeUnknown,
-    Rejected,
+}
+
+// remembers what the reservation replaced so a rejected create can undo only its own changes
+#[derive(Debug, Clone)]
+struct CreateReservation {
+    vmid: Ulid,
+    agent_id: ActorId,
+    reserved_at: Instant,
+    previous_manifest: Option<VmManifest>,
+    previous_tombstone: Option<VmTombstone>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VmLookup {
+    Found(ActorId),
+    Missing,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RejectedCreateSettlement {
+    RollbackReservation,
+    KeepVmOwner(ActorId),
+    KeepAgentOwner,
+    RollbackAndAwaitCleanup { cleanup_confirmed: bool },
+}
+
+#[derive(Debug)]
+enum CreateAttempt {
+    Accepted(Box<CreateVMReply>),
+    Rejected {
+        error: String,
+        settlement: RejectedCreateSettlement,
+    },
+    OutcomeUnknown(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DeleteAttempt {
     Confirmed,
     Failed(String),
+}
+
+struct OwnerDeleteResult {
+    owner: VmDeleteOwner,
+    attempt: DeleteAttempt,
+    responded: bool,
 }
 
 /// An eventually consistent, in-memory VM scheduler.

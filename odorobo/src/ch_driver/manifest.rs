@@ -121,7 +121,7 @@ pub fn to_vm_config(manifest: &VmManifest, runtime_dir: &Path) -> Result<VmConfi
         disks: (!disks.is_empty()).then_some(disks),
         net: (!networks.is_empty()).then_some(networks),
         vsock,
-        platform: Some(PlatformConfig {
+        platform: desired.cloud_init.is_some().then(|| PlatformConfig {
             serial_number: Some("ds=nocloud".to_owned()),
             ..Default::default()
         }),
@@ -226,10 +226,7 @@ mod tests {
         let config = convert(&minimal()).expect("minimal manifest converts");
         assert_eq!(config.cpus.expect("cpus").boot_vcpus, 2);
         assert_eq!(config.memory.expect("memory").size, 1024);
-        assert_eq!(
-            config.platform.expect("platform").serial_number.as_deref(),
-            Some("ds=nocloud")
-        );
+        assert!(config.platform.is_none());
     }
 
     #[test]

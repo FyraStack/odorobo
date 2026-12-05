@@ -72,7 +72,7 @@ impl VMCleanupRecord {
         *self.vmm_pid.lock().expect("cleanup record lock poisoned")
     }
 
-    fn record_vmm(&self, pid: u32) {
+    pub(crate) fn record_vmm(&self, pid: u32) {
         *self.vmm_pid.lock().expect("cleanup record lock poisoned") = Some(pid);
     }
 
@@ -340,7 +340,7 @@ fn allocate_vsock_cid(
         );
         return Ok(Some(reservation));
     }
-    vsock_cids.ensure_no_active_lease(vmid)?;
+    vsock_cids.release(vmid, None)?;
     Ok(None)
 }
 
@@ -400,6 +400,22 @@ fn manifest_with_resolved_vsock_cid(manifest: &VmManifest) -> VmManifest {
     resolved
 }
 
+async fn to_vm_config_off_runtime(
+    manifest: VmManifest,
+    runtime_dir: std::path::PathBuf,
+) -> Result<cloud_hypervisor_client::models::VmConfig> {
+    tokio::task::spawn_blocking(move || to_vm_config(&manifest, &runtime_dir))
+        .await
+        .map_err(|error| Report::msg(format!("VM config translation task failed: {error}")))?
+}
+
+async fn remove_runtime_dir_if_present(runtime_dir: &std::path::Path) -> std::io::Result<()> {
+    match tokio::fs::remove_dir_all(runtime_dir).await {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
 fn rollback_vsock_cid(
     vsock_cids: &VsockCidAllocator,
     vmid: ulid::Ulid,
@@ -445,13 +461,13 @@ impl Actor for VMActor {
             .as_ref()
             .is_some_and(|manifest| manifest.desired.boot.start);
         let runtime_dir = VMInstance::runtime_dir_for(&vmid.to_string());
-        let vm_config_for_ch = match vm_config
-            .as_ref()
-            .map(manifest_with_resolved_vsock_cid)
-            .as_ref()
-            .map(|manifest| to_vm_config(manifest, &runtime_dir))
-            .transpose()
-        {
+        let translated = match vm_config.as_ref().map(manifest_with_resolved_vsock_cid) {
+            Some(manifest) => to_vm_config_off_runtime(manifest, runtime_dir.clone())
+                .await
+                .map(Some),
+            None => Ok(None),
+        };
+        let vm_config_for_ch = match translated {
             Ok(config) => config,
             Err(error) => {
                 rollback_vsock_cid(&vsock_cids, vmid, cid_reservation)
@@ -487,9 +503,7 @@ impl Actor for VMActor {
                 if error.downcast_ref::<FailedStartupCleanup>().is_some() {
                     return Err(error);
                 }
-                if let Err(cleanup_error) = std::fs::remove_dir_all(&runtime_dir)
-                    && cleanup_error.kind() != std::io::ErrorKind::NotFound
-                {
+                if let Err(cleanup_error) = remove_runtime_dir_if_present(&runtime_dir).await {
                     return Err(Report::new(FailedStartupCleanup(format!(
                         "{error}; failed to clean VM runtime directory: {cleanup_error}"
                     ))));
@@ -605,9 +619,7 @@ impl Actor for VMActor {
             task.abort();
         }
         let mut errors = Vec::new();
-        if let Err(error) = self.vm_instance.stop().await {
-            errors.push(error);
-        }
+        let stop_result = self.vm_instance.stop().await;
         let process_exited = if let Some((kill_sender, watcher)) = self.process_watcher.take() {
             let _send_result: std::result::Result<(), ()> = kill_sender.send(());
             match watcher.await {
@@ -624,6 +636,9 @@ impl Actor for VMActor {
                 }
             }
         } else {
+            errors.push(Report::msg(
+                "VM has no process watcher, so its VMM exit can't be confirmed; skipping cleanup",
+            ));
             false
         };
 
@@ -661,6 +676,14 @@ impl Actor for VMActor {
                     .release(self.vmid, self.cleanup.lease_token())
             {
                 errors.push(error);
+            }
+        }
+
+        if let Err(stop_error) = stop_result {
+            if process_exited && errors.is_empty() {
+                warn!(vmid = %self.vmid, ?stop_error, "graceful VM stop reported an error, but the VMM exited and cleanup succeeded");
+            } else {
+                errors.insert(0, stop_error);
             }
         }
 
@@ -770,6 +793,16 @@ impl Message<MigrateVMReceive> for VMActor {
             };
         }
 
+        if self.manifest.is_some() || self.vm_instance.vm_config.is_some() {
+            return MigrateVMReceiveReply {
+                listening_address: String::new(),
+                error: Some(
+                    "VM actor is already running or has already received a VM; refusing to receive a migration"
+                        .to_owned(),
+                ),
+            };
+        }
+
         if let Err(error) = validate_migration_manifest(&msg.config) {
             return MigrateVMReceiveReply {
                 listening_address: String::new(),
@@ -821,7 +854,7 @@ impl Message<MigrateVMReceive> for VMActor {
         // leave behind a migration listener that can never complete.
         let runtime_dir = VMInstance::runtime_dir_for(&self.vmid.to_string());
         let resolved_manifest = manifest_with_resolved_vsock_cid(&prep_manifest);
-        let config = match to_vm_config(&resolved_manifest, &runtime_dir) {
+        let config = match to_vm_config_off_runtime(resolved_manifest, runtime_dir).await {
             Ok(config) => config,
             Err(error) => {
                 ctx.stop();
@@ -948,8 +981,9 @@ impl Message<MigrationFinished> for VMActor {
 #[cfg(test)]
 mod vsock_manifest_tests {
     use super::{
-        FailedStartupCleanup, MigrationState, VMCleanupRecord, manifest_with_resolved_vsock_cid,
-        migration_vsock_cid, rollback_vsock_cid, validate_migration_manifest,
+        FailedStartupCleanup, MigrationState, VMCleanupRecord, allocate_vsock_cid,
+        manifest_with_resolved_vsock_cid, migration_vsock_cid, rollback_vsock_cid,
+        validate_migration_manifest,
     };
     use crate::manifest::{ObservedState, ObservedStatus, VmManifest};
     use crate::vsock_cid::VsockCidAllocator;
@@ -1067,6 +1101,45 @@ mod vsock_manifest_tests {
         receive_succeeded.store(true, Ordering::SeqCst);
         rollback_vsock_cid(&allocator, vmid, state.uncommitted_reservation()).unwrap();
         drop(allocator.ensure_no_active_lease(vmid).unwrap_err());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn dropping_vsock_from_the_manifest_releases_a_stopped_vms_cid() {
+        let directory =
+            std::env::temp_dir().join(format!("odorobo-vsock-removed-{}", ulid::Ulid::generate()));
+        let allocator = VsockCidAllocator::new(directory.join("registry.json"));
+        let vmid = ulid::Ulid::generate();
+        let cleanup = VMCleanupRecord::default();
+        let mut manifest: VmManifest =
+            serde_json::from_str(include_str!("../../../docs/fixtures/manifest/vsock.json"))
+                .expect("vsock fixture parses");
+        manifest.desired.vsock.as_mut().unwrap().guest_cid = Some(42);
+
+        let reservation = allocate_vsock_cid(&allocator, vmid, &mut manifest, false, &cleanup)
+            .unwrap()
+            .unwrap();
+        drop(
+            allocate_vsock_cid(&allocator, vmid, &mut manifest.clone(), false, &cleanup)
+                .unwrap_err(),
+        );
+        allocator
+            .record_vmm_process_owned(vmid, reservation.token, u32::MAX)
+            .unwrap();
+
+        manifest.desired.vsock = None;
+        assert!(
+            allocate_vsock_cid(&allocator, vmid, &mut manifest, false, &cleanup)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            allocator
+                .reserve(ulid::Ulid::generate(), Some(42))
+                .unwrap()
+                .cid,
+            42
+        );
         std::fs::remove_dir_all(directory).unwrap();
     }
 
