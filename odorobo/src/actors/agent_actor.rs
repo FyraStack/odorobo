@@ -121,13 +121,24 @@ impl Actor for AgentActor {
         Ok(Self {
             vcpus: u32::try_from(sys.cpus().len()).unwrap_or(u32::MAX),
             memory: ByteSize::b(sys.total_memory()),
+            metadata: ObjectMetadata {
+                labels: args
+                    .labels
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+                annotations: args
+                    .annotations
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+            },
             config: args,
             vms: AHashMap::new(),
             used_vcpus: 0,
             used_memory_bytes: 0,
             membership_revision: 0,
             status_history: StatusChangeHistory::new(),
-            metadata: ObjectMetadata::default(),
         })
     }
 

@@ -82,6 +82,25 @@ pub struct NetworkConfig {
     pub network_mode: Option<NetworkMode>,
     /// Without it, routed networks stay node-local VRFs.
     pub evpn: Option<EvpnConfig>,
+    /// Public uplink; without it no guest can join one.
+    pub uplink: Option<UplinkConfig>,
+}
+
+/// Public addressing for guests without routing them through a network object.
+///
+/// The node moves `interface` into a VRF of its own, answers ARP out of `pool`
+/// for the guests it hosts, and forwards their traffic to `gateway`. Nothing is
+/// announced: the upstream router keeps the pool as a connected route.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct UplinkConfig {
+    /// Interface facing the upstream router, already on the public segment.
+    pub interface: String,
+    /// Addresses guests may take; the node answers for them with proxy ARP.
+    pub pool: Ipv4Net,
+    /// Next hop for guest traffic, normally the routers' segment address.
+    pub gateway: Ipv4Addr,
+    #[serde(default)]
+    pub mtu: Option<u16>,
 }
 
 /// L3 routing configuration for guests
@@ -276,6 +295,7 @@ mod tests {
                     upstream_iface: "test0".to_owned(),
                 }),
                 evpn: None,
+                uplink: None,
             },
             ..Default::default()
         };

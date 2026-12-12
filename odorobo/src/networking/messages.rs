@@ -20,10 +20,12 @@ pub struct AttachNic {
     pub network_id: String,
     /// Host TAP device name created for this VM by Cloud Hypervisor.
     pub tap_name: String,
-    /// MAC address used for DHCP lease lookups on bridged networks.
-    pub mac_address: Option<String>,
+    /// Guest MAC; matches published ports to this NIC and DHCP leases on bridged networks.
+    pub mac_address: String,
     /// Static guest address; required on routed networks.
     pub address: Option<Ipv4Addr>,
+    /// The NIC joins the node's public uplink rather than a network.
+    pub uplink: bool,
 }
 
 /// Detaches a NIC TAP device from whichever network holds it.
@@ -64,6 +66,28 @@ pub struct LookupNetwork {
 #[derive(Debug, Clone, Reply)]
 pub struct LookupNetworkReply {
     pub network: Option<Network>,
+}
+
+/// Requests the node's public uplink, if one is configured.
+#[derive(Debug, Clone)]
+pub struct GetUplink;
+
+/// Reply to [`GetUplink`].
+#[derive(Debug, Clone, Reply)]
+pub struct GetUplinkReply {
+    pub uplink: Option<UplinkView>,
+}
+
+/// Uplink parameters the VM actor needs to build a NIC plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UplinkView {
+    /// Interface facing the upstream router.
+    pub interface: String,
+    /// Address guests send their traffic to.
+    pub gateway: Ipv4Addr,
+    /// Addresses guests may take.
+    pub pool: ipnet::Ipv4Net,
+    pub mtu: u16,
 }
 
 /// Requests a snapshot of the local networking actor state.

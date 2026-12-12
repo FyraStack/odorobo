@@ -6,7 +6,7 @@ use std::{
 };
 
 use crate::ch_driver::transform::networking::MAX_IFNAME_LEN;
-use crate::config::{DhcpConfig, NetworkConfig, NetworkMode};
+use crate::config::{DhcpConfig, NetworkConfig, NetworkMode, UplinkConfig};
 use crate::messages::network::{
     EnsureNetwork, EnsureNetworkReply, GetVtep, GetVtepReply, NetworkUpdate, RemoveNetwork,
     RemoveNetworkReply, SyncNetwork, SyncNetworkReply,
@@ -15,8 +15,9 @@ use crate::network::{DhcpPool, Network, NetworkProvider};
 use crate::networking::fabric::Fabric;
 use crate::networking::mesh::{MeshPeers, PeerDiscovery, PeerUpdate};
 use crate::networking::messages::{
-    AttachNic, AttachedNic, DetachNic, LookupNetwork, LookupNetworkReply, NetworkStatus,
-    NetworkSummary, PublishPorts, Status, UnpublishPorts,
+    AttachNic, AttachedNic, DetachNic, GetUplink, GetUplinkReply, LookupNetwork,
+    LookupNetworkReply, NetworkStatus, NetworkSummary, PublishPorts, Status, UnpublishPorts,
+    UplinkView,
 };
 use crate::networking::sync::{NetworkSyncFence, SyncDecision};
 use crate::ports::{PortMapping, lease_ip};
@@ -26,7 +27,7 @@ use ipnet::Ipv4Net;
 use kameo::{message::Context, prelude::*};
 use nftables::{
     batch::Batch as NftBatch,
-    expr::{Expression, Meta, MetaKey, NamedExpression, Payload, PayloadField},
+    expr::{Expression, Meta, MetaKey, NamedExpression, Payload, PayloadField, SetItem},
     helper::{apply_ruleset, get_current_ruleset},
     schema::{Chain as NftChain, NfListObject, NfObject, Rule as NftRule, Table as NftTable},
     stmt::{Counter, Match as NftMatch, NAT, NATFamily, Operator, Statement},
@@ -38,7 +39,7 @@ use rtnetlink::packet_route::{
         AfSpecInet6, AfSpecUnspec, In6AddrGenMode, InfoData, InfoVrf, LinkAttribute, LinkInfo,
         LinkMessage,
     },
-    route::{RouteMessage, RouteScope, RouteType},
+    route::{RouteAddress, RouteAttribute, RouteMessage, RouteScope, RouteType},
 };
 use rtnetlink::{
     Error as NetlinkError, Handle, LinkBridge, LinkBridgePort, LinkMessageBuilder, LinkUnspec,
@@ -54,15 +55,24 @@ const NFT_TABLE: &str = "odorobo";
 const NFT_DNAT_CHAIN: &str = "container_dnat";
 const NFT_NIC_GUARD_CHAIN: &str = "nic_guard";
 const NFT_GUEST_NAT_CHAIN: &str = "guest_nat";
+const NFT_UPLINK_GUARD_CHAIN: &str = "uplink_guard";
+const UPLINK_ISOLATION_COMMENT: &str = "odorobo uplink isolation";
 const DNAT_PRIORITY: i32 = -100;
 const ANTISPOOF_PRIORITY: i32 = -150;
 const GUEST_NAT_PRIORITY: i32 = 100;
+const UPLINK_GUARD_PRIORITY: i32 = 0;
 const VXLAN_PORT: u16 = 4789;
 const NODE_ID_LENGTH: usize = 32;
 /// Tenant routing tables sit above the 24-bit VNI range.
 const VRF_TABLE_BASE: u32 = 0x0100_0000;
 /// Routing table of the node-local VRF from `network_mode`, one per node.
 const NODE_VRF_TABLE: u32 = 0x0200_0000;
+/// VRF that holds the public uplink and every guest attached to it.
+const UPLINK_VRF: &str = "vrfpublic";
+/// Routing table of the uplink VRF, above the node-local one.
+const UPLINK_TABLE: u32 = 0x0200_0001;
+/// MTU of the uplink when the config does not set one.
+const UPLINK_MTU: u16 = 1500;
 /// Metric of a VRF's unreachable default, high enough for any learned default to win.
 const VRF_UNREACHABLE_METRIC: u32 = 4_278_198_272;
 /// How often the agent re-applies its FRR configuration, which FRR loses when it restarts.
@@ -149,7 +159,7 @@ impl Actor for DhcpActor {
 struct Member {
     vmid: Ulid,
     tap_name: String,
-    mac_address: Option<String>,
+    mac_address: String,
     address: Option<Ipv4Addr>,
 }
 
@@ -169,6 +179,60 @@ struct RoutedState {
     mtu: u16,
     l3vni: Option<L3Vni>,
     members: Vec<Member>,
+}
+
+/// The VRF-side parameters a routed NIC needs, shared by networks and the uplink.
+#[derive(Clone, Copy)]
+struct RoutedTarget<'a> {
+    vrf: &'a str,
+    vrf_index: u32,
+    table_id: u32,
+    gateway: Ipv4Addr,
+    mtu: u16,
+    /// Answers the guest's gateway ARP from the tap instead of holding the address.
+    /// An uplink has no address of its own, so the local route would source ARP
+    /// for the upstream gateway from the tap's address and the router ignores it.
+    proxy_gateway: bool,
+}
+
+impl<'a> From<&'a RoutedState> for RoutedTarget<'a> {
+    fn from(state: &'a RoutedState) -> Self {
+        Self {
+            vrf: &state.vrf,
+            vrf_index: state.vrf_index,
+            table_id: state.table_id,
+            gateway: state.gateway,
+            mtu: state.mtu,
+            proxy_gateway: false,
+        }
+    }
+}
+
+/// The public uplink from `config.json` and the guests attached to it.
+struct UplinkState {
+    interface: String,
+    vrf: String,
+    vrf_index: u32,
+    table_id: u32,
+    gateway: Ipv4Addr,
+    pool: Ipv4Net,
+    mtu: u16,
+    members: Vec<Member>,
+}
+
+impl UplinkState {
+    /// TAPs and addresses of the guests on this node's uplink.
+    fn isolation_sets(&self) -> (Vec<String>, Vec<Ipv4Addr>) {
+        let mut taps = Vec::with_capacity(self.members.len());
+        let mut addresses = Vec::with_capacity(self.members.len());
+        for member in &self.members {
+            taps.push(member.tap_name.clone());
+            if let Some(address) = member.address {
+                addresses.push(address);
+            }
+        }
+        (taps, addresses)
+    }
 }
 
 struct BridgedState {
@@ -627,6 +691,8 @@ pub struct NetworkAgentActor {
     fabric: Option<Fabric>,
     fabric_reconciler: Option<tokio::task::JoinHandle<()>>,
     mesh: MeshPeers,
+    /// Public addressing for guests, realized outside the network map.
+    uplink: Option<UplinkState>,
 }
 
 /// Re-applies this node's FRR configuration.
@@ -684,6 +750,7 @@ impl Actor for NetworkAgentActor {
                 .then(|| spawn_fabric_reconciler(&actor_ref)),
             fabric,
             mesh,
+            uplink: None,
         };
 
         if let Some(legacy) = legacy {
@@ -694,6 +761,14 @@ impl Actor for NetworkAgentActor {
         }
 
         enable_host_forwarding().wrap_err("failed to enable host forwarding settings")?;
+        if let Some(uplink) = actor.config.uplink.clone() {
+            actor.uplink = Some(
+                actor
+                    .ensure_uplink(&uplink)
+                    .await
+                    .wrap_err("failed to realize the public uplink")?,
+            );
+        }
         Self::clear_port_rules().wrap_err("failed to clear stale port rules")?;
         Self::prune_stale_antispoof_rules(&actor.netlink_handle)
             .await
@@ -863,6 +938,8 @@ impl NetworkAgentActor {
 
     /// Detaches one tap, tolerating a tap that is already gone.
     async fn detach_tap(handle: &Handle, tap_name: &str) -> Result<(), Report> {
+        // Down first: the guard only comes off while the tap cannot transmit.
+        Self::set_link_down(handle, tap_name).await?;
         Self::remove_antispoof_rules(tap_name)?;
         if let Some(tap) = lookup_link(handle, tap_name).await? {
             handle
@@ -1093,6 +1170,7 @@ impl NetworkAgentActor {
                 tap_name: member.tap_name.clone(),
                 mac_address: member.mac_address.clone(),
                 address: member.address,
+                uplink: false,
             })
             .await?;
         }
@@ -1205,6 +1283,95 @@ impl NetworkAgentActor {
             "routed network realized"
         );
         Ok(state)
+    }
+
+    /// Moves the public uplink into its own VRF.
+    ///
+    /// The interface stays unnumbered: the kernel answers ARP for the guests out
+    /// of the pool, which is enough while the upstream router keeps the pool as
+    /// a connected route.
+    async fn ensure_uplink(&self, config: &UplinkConfig) -> Result<UplinkState, Report> {
+        let handle = &self.netlink_handle;
+        let mtu = config.mtu.unwrap_or(UPLINK_MTU);
+        let uplink = lookup_link(handle, &config.interface)
+            .await?
+            .ok_or_else(|| eyre!("uplink interface {} does not exist", config.interface))?;
+        let vrf_index = ensure_link(
+            handle,
+            UPLINK_VRF,
+            LinkVrf::new(UPLINK_VRF, UPLINK_TABLE).up().build(),
+        )
+        .await?;
+
+        handle
+            .link()
+            .set(
+                LinkUnspec::new_with_index(uplink.header.index)
+                    .controller(vrf_index)
+                    .mtu(u32::from(mtu))
+                    .up()
+                    .build(),
+            )
+            .execute()
+            .await
+            .wrap_err_with(|| format!("failed to move {} into {UPLINK_VRF}", config.interface))?;
+
+        Self::ensure_host_route(handle, uplink.header.index, config.gateway).await?;
+        Self::ensure_vrf_default_route(handle, uplink.header.index, config.gateway, UPLINK_TABLE)
+            .await?;
+
+        // Proxy ARP answers the router for every guest in the pool; the reply
+        // leaves from an interface the main table has no route back for.
+        write_sysctl(
+            &format!("net/ipv4/conf/{}/proxy_arp", config.interface),
+            "1",
+        )?;
+        write_sysctl(
+            &format!("net/ipv4/conf/{}/rp_filter", config.interface),
+            "0",
+        )?;
+
+        Self::ensure_uplink_isolation(&[], &[])?;
+
+        info!(
+            interface = %config.interface,
+            gateway = %config.gateway,
+            pool = %config.pool,
+            table = UPLINK_TABLE,
+            "realized the public uplink"
+        );
+
+        Ok(UplinkState {
+            interface: config.interface.clone(),
+            vrf: UPLINK_VRF.to_owned(),
+            vrf_index,
+            table_id: UPLINK_TABLE,
+            gateway: config.gateway,
+            pool: config.pool,
+            mtu,
+            members: Vec::new(),
+        })
+    }
+
+    /// Puts the uplink's gateway on-link inside the uplink table.
+    async fn ensure_host_route(
+        handle: &Handle,
+        interface_index: u32,
+        gateway: Ipv4Addr,
+    ) -> Result<(), Report> {
+        let route = RouteMessageBuilder::<Ipv4Addr>::new()
+            .table_id(UPLINK_TABLE)
+            .output_interface(interface_index)
+            .scope(RouteScope::Link)
+            .destination_prefix(gateway, 32)
+            .build();
+        handle
+            .route()
+            .add(route)
+            .replace()
+            .execute()
+            .await
+            .wrap_err_with(|| format!("failed to route {gateway} through the uplink"))
     }
 
     /// Realizes a node-local VRF: one VRF on this node, no VXLAN, nothing announced.
@@ -1430,6 +1597,9 @@ impl NetworkAgentActor {
     }
 
     async fn attach_nic(&mut self, msg: AttachNic) -> Result<(), Report> {
+        if msg.uplink {
+            return self.attach_uplink(&msg).await;
+        }
         let Some(entry) = self.networks.get_mut(&msg.network_id) else {
             return Err(eyre!("unknown network {}", msg.network_id));
         };
@@ -1454,6 +1624,66 @@ impl NetworkAgentActor {
         Ok(())
     }
 
+    /// Attaches a NIC to the public uplink, which lives outside the network map.
+    async fn attach_uplink(&mut self, msg: &AttachNic) -> Result<(), Report> {
+        let Self {
+            uplink,
+            netlink_handle,
+            ..
+        } = self;
+        let Some(uplink) = uplink.as_mut() else {
+            return Err(eyre!(
+                "NIC {} joins the uplink, but this node has no uplink configured",
+                msg.network_id
+            ));
+        };
+        if uplink
+            .members
+            .iter()
+            .any(|member| member.vmid == msg.vmid && member.tap_name == msg.tap_name)
+        {
+            info!(vmid = %msg.vmid, tap = %msg.tap_name, "NIC already attached");
+            return Ok(());
+        }
+
+        let address = msg
+            .address
+            .ok_or_else(|| eyre!("uplink NIC for VM {} requires a static address", msg.vmid))?;
+        if !uplink.pool.contains(&address) {
+            return Err(eyre!(
+                "{address} is outside the uplink pool {}",
+                uplink.pool
+            ));
+        }
+
+        let target = RoutedTarget {
+            vrf: &uplink.vrf,
+            vrf_index: uplink.vrf_index,
+            table_id: uplink.table_id,
+            gateway: uplink.gateway,
+            mtu: uplink.mtu,
+            proxy_gateway: true,
+        };
+        Self::attach_routed(netlink_handle, target, msg).await?;
+        uplink.members.push(Member {
+            vmid: msg.vmid,
+            tap_name: msg.tap_name.clone(),
+            mac_address: msg.mac_address.clone(),
+            address: Some(address),
+        });
+        let (taps, addresses) = uplink.isolation_sets();
+        Self::ensure_uplink_isolation(&taps, &addresses)
+            .wrap_err("failed to isolate the uplink TAPs after the attach")?;
+
+        info!(
+            vmid = %msg.vmid,
+            tap = %msg.tap_name,
+            interface = %uplink.interface,
+            "attached NIC to the public uplink"
+        );
+        Ok(())
+    }
+
     async fn attach_to_network(
         handle: &Handle,
         entry: &mut NetworkEntry,
@@ -1461,7 +1691,7 @@ impl NetworkAgentActor {
     ) -> Result<(), Report> {
         let address = match &entry.realized {
             Realized::Routed(state) => {
-                Self::attach_routed(handle, state, msg).await?;
+                Self::attach_routed(handle, RoutedTarget::from(state), msg).await?;
                 msg.address
             }
             Realized::Bridged(state) => {
@@ -1480,7 +1710,7 @@ impl NetworkAgentActor {
 
     async fn attach_routed(
         handle: &Handle,
-        state: &RoutedState,
+        target: RoutedTarget<'_>,
         msg: &AttachNic,
     ) -> Result<(), Report> {
         let address = msg.address.ok_or_else(|| {
@@ -1495,15 +1725,25 @@ impl NetworkAgentActor {
             .ok_or_else(|| eyre!("tap {} not found", msg.tap_name))?;
         let tap_index = tap.header.index;
 
-        Self::configure_tap(handle, tap_index, msg, state.vrf_index, Some(state.mtu))
+        // Quiesce first: the hypervisor created the tap up, before its guard.
+        Self::set_link_down(handle, &msg.tap_name).await?;
+        Self::configure_tap(handle, tap_index, msg, target.vrf_index, Some(target.mtu))
             .await
             .wrap_err_with(|| {
-                format!("failed to attach tap {} to vrf {}", msg.tap_name, state.vrf)
+                format!(
+                    "failed to attach tap {} to vrf {}",
+                    msg.tap_name, target.vrf
+                )
             })?;
-        ensure_address(handle, tap_index, &msg.tap_name, state.gateway, 32).await?;
-        Self::add_vm_route(handle, tap_index, &msg.tap_name, address, state.table_id).await?;
+        if !target.proxy_gateway {
+            ensure_address(handle, tap_index, &msg.tap_name, target.gateway, 32).await?;
+        }
         write_tap_sysctls(&msg.tap_name)?;
         Self::ensure_antispoof_rule(&msg.tap_name, address)?;
+        // The guard is in place; only now may the TAP transmit.
+        Self::set_link_up(handle, &msg.tap_name).await?;
+        // The kernel refuses a nexthop route while its device is down.
+        Self::add_vm_route(handle, tap_index, &msg.tap_name, address, target.table_id).await?;
         Ok(())
     }
 
@@ -1519,6 +1759,7 @@ impl NetworkAgentActor {
             .await?
             .ok_or_else(|| eyre!("tap {} not found", msg.tap_name))?;
 
+        Self::set_link_down(handle, &msg.tap_name).await?;
         Self::configure_tap(handle, tap.header.index, msg, bridge.header.index, None)
             .await
             .wrap_err_with(|| {
@@ -1527,9 +1768,11 @@ impl NetworkAgentActor {
                     msg.tap_name, state.bridge
                 )
             })?;
+        Self::set_link_up(handle, &msg.tap_name).await?;
         Ok(())
     }
 
+    /// Sets the TAP alias, controller and MTU; the caller brings it up last.
     async fn configure_tap(
         handle: &Handle,
         tap_index: u32,
@@ -1539,14 +1782,43 @@ impl NetworkAgentActor {
     ) -> Result<(), NetlinkError> {
         let mut link = LinkUnspec::new_with_index(tap_index)
             .alias(format!("odorobo {} {}", msg.vmid, msg.network_id))
-            .controller(controller_index)
-            .up();
+            .controller(controller_index);
         if let Some(mtu) = mtu {
             link = link.mtu(u32::from(mtu));
         }
         handle.link().set(link.build()).execute().await
     }
 
+    /// Brings a TAP down; a TAP that is already gone counts as quiesced.
+    async fn set_link_down(handle: &Handle, tap_name: &str) -> Result<(), Report> {
+        if let Some(tap) = lookup_link(handle, tap_name).await? {
+            handle
+                .link()
+                .set(LinkUnspec::new_with_index(tap.header.index).down().build())
+                .execute()
+                .await
+                .wrap_err_with(|| format!("failed to bring tap {tap_name} down"))?;
+        }
+        Ok(())
+    }
+
+    /// Brings a configured TAP up; the caller does this only once its guard exists.
+    async fn set_link_up(handle: &Handle, tap_name: &str) -> Result<(), Report> {
+        let tap = lookup_link(handle, tap_name)
+            .await?
+            .ok_or_else(|| eyre!("tap {tap_name} vanished before it could be brought up"))?;
+        handle
+            .link()
+            .set(LinkUnspec::new_with_index(tap.header.index).up().build())
+            .execute()
+            .await
+            .wrap_err_with(|| format!("failed to bring tap {tap_name} up"))
+    }
+
+    /// Adds the VM's `/32` to the network table.
+    ///
+    /// An identical route from an earlier attempt is accepted so a failed
+    /// attach can be retried; another tap claiming the address is not.
     async fn add_vm_route(
         handle: &Handle,
         tap_index: u32,
@@ -1554,26 +1826,81 @@ impl NetworkAgentActor {
         address: Ipv4Addr,
         table_id: u32,
     ) -> Result<(), Report> {
-        handle
-            .route()
-            .add(
-                RouteMessageBuilder::<Ipv4Addr>::new()
-                    .table_id(table_id)
-                    .output_interface(tap_index)
-                    .scope(RouteScope::Link)
-                    .destination_prefix(address, 32)
-                    .build(),
-            )
-            .execute()
-            .await
-            .wrap_err_with(|| {
+        let route = RouteMessageBuilder::<Ipv4Addr>::new()
+            .table_id(table_id)
+            .output_interface(tap_index)
+            .scope(RouteScope::Link)
+            .destination_prefix(address, 32)
+            .build();
+        match handle.route().add(route).execute().await {
+            Ok(()) => Ok(()),
+            Err(NetlinkError::NetlinkError(err)) if err.raw_code() == -libc::EEXIST => {
+                Self::accept_existing_vm_route(handle, tap_index, tap_name, address, table_id).await
+            }
+            Err(err) => Err(err).wrap_err_with(|| {
                 format!("failed to add route {address}/32 via tap {tap_name} to table {table_id}")
-            })?;
-        Ok(())
+            }),
+        }
+    }
+
+    /// Accepts an existing `/32` route only when it already points at the tap.
+    async fn accept_existing_vm_route(
+        handle: &Handle,
+        tap_index: u32,
+        tap_name: &str,
+        address: Ipv4Addr,
+        table_id: u32,
+    ) -> Result<(), Report> {
+        let mut stream = handle
+            .route()
+            .get(RouteMessageBuilder::<Ipv4Addr>::new().build())
+            .execute();
+        while let Some(route) = stream
+            .try_next()
+            .await
+            .wrap_err_with(|| format!("failed to inspect routes in table {table_id}"))?
+        {
+            if Self::route_table_id(&route) != table_id
+                || route.header.destination_prefix_length != 32
+                || !route.attributes.iter().any(|attribute| {
+                    matches!(
+                        attribute,
+                        RouteAttribute::Destination(RouteAddress::Inet(destination))
+                            if *destination == address
+                    )
+                })
+            {
+                continue;
+            }
+            if route.attributes.iter().any(
+                |attribute| matches!(attribute, RouteAttribute::Oif(index) if *index == tap_index),
+            ) {
+                return Ok(());
+            }
+            return Err(eyre!(
+                "address {address} is already routed in table {table_id} without tap {tap_name}"
+            ));
+        }
+        Err(eyre!(
+            "the kernel reported a route for {address} in table {table_id} but did not list one"
+        ))
+    }
+
+    /// Reads a route's table id; large ids live in `RTA_TABLE`, not the header.
+    fn route_table_id(route: &RouteMessage) -> u32 {
+        route
+            .attributes
+            .iter()
+            .find_map(|attribute| match attribute {
+                RouteAttribute::Table(table) => Some(*table),
+                _ => None,
+            })
+            .unwrap_or_else(|| u32::from(route.header.table))
     }
 
     async fn detach_nic(&mut self, msg: DetachNic) -> Result<(), Report> {
         let mut removed = None;
+        let mut uplink_member = false;
         for (id, entry) in &mut self.networks {
             let members = entry.members_mut();
             if let Some(index) = members
@@ -1583,6 +1910,17 @@ impl NetworkAgentActor {
                 removed = Some((id.clone(), members.remove(index)));
                 break;
             }
+        }
+        if removed.is_none()
+            && let Some(uplink) = self.uplink.as_mut()
+            && let Some(index) = uplink
+                .members
+                .iter()
+                .position(|member| member.vmid == msg.vmid && member.tap_name == msg.tap_name)
+        {
+            let interface = uplink.interface.clone();
+            removed = Some((interface, uplink.members.remove(index)));
+            uplink_member = true;
         }
 
         let Some((network_id, member)) = removed else {
@@ -1595,6 +1933,12 @@ impl NetworkAgentActor {
         };
 
         Self::detach_tap(&self.netlink_handle, &member.tap_name).await?;
+
+        if uplink_member && let Some(uplink) = self.uplink.as_ref() {
+            let (taps, addresses) = uplink.isolation_sets();
+            Self::ensure_uplink_isolation(&taps, &addresses)
+                .wrap_err("failed to isolate the uplink TAPs after the detach")?;
+        }
 
         info!(
             vmid = %msg.vmid,
@@ -1609,17 +1953,21 @@ impl NetworkAgentActor {
         for entry in self.networks.values() {
             match &entry.realized {
                 Realized::Routed(state) => {
-                    if let Some(member) = state.members.iter().find(|member| {
-                        member.vmid == vmid && member.mac_address.as_deref() == Some(mac_address)
-                    }) && let Some(address) = member.address
+                    if let Some(member) = state
+                        .members
+                        .iter()
+                        .find(|member| member.vmid == vmid && member.mac_address == mac_address)
+                        && let Some(address) = member.address
                     {
                         return PublishTarget::Static(address);
                     }
                 }
                 Realized::Bridged(state) => {
-                    if state.members.iter().any(|member| {
-                        member.vmid == vmid && member.mac_address.as_deref() == Some(mac_address)
-                    }) {
+                    if state
+                        .members
+                        .iter()
+                        .any(|member| member.vmid == vmid && member.mac_address == mac_address)
+                    {
                         return PublishTarget::Lease(state.lease_file.clone());
                     }
                 }
@@ -2023,6 +2371,91 @@ impl NetworkAgentActor {
         Ok(())
     }
 
+    fn tap_set(taps: &[String]) -> Expression<'static> {
+        Expression::Named(NamedExpression::Set(
+            taps.iter()
+                .map(|tap| SetItem::Element(Expression::String(tap.clone().into())))
+                .collect(),
+        ))
+    }
+
+    fn address_set(addresses: &[Ipv4Addr]) -> Expression<'static> {
+        Expression::Named(NamedExpression::Set(
+            addresses
+                .iter()
+                .map(|address| SetItem::Element(Expression::String(address.to_string().into())))
+                .collect(),
+        ))
+    }
+
+    /// Drops traffic from an uplink TAP to another guest's address on this node.
+    ///
+    /// The rule sits at prerouting because the forward hook sees the VRF device as
+    /// the ingress interface, not the TAP the packet arrived on.
+    fn uplink_isolation_rule(taps: &[String], addresses: &[Ipv4Addr]) -> NftRule<'static> {
+        NftRule {
+            family: NfFamily::IP,
+            table: NFT_TABLE.into(),
+            chain: NFT_UPLINK_GUARD_CHAIN.into(),
+            expr: vec![
+                Statement::Match(NftMatch {
+                    left: Expression::Named(NamedExpression::Meta(Meta {
+                        key: MetaKey::Iifname,
+                    })),
+                    right: Self::tap_set(taps),
+                    op: Operator::EQ,
+                }),
+                Statement::Match(NftMatch {
+                    left: Expression::Named(NamedExpression::Payload(Payload::PayloadField(
+                        PayloadField {
+                            protocol: "ip".into(),
+                            field: "daddr".into(),
+                        },
+                    ))),
+                    right: Self::address_set(addresses),
+                    op: Operator::EQ,
+                }),
+                Statement::Counter(Counter::Anonymous(None)),
+                Statement::Drop(None),
+            ]
+            .into(),
+            handle: None,
+            index: None,
+            comment: Some(UPLINK_ISOLATION_COMMENT.into()),
+        }
+    }
+
+    /// Rewrites the isolation rule for the current uplink TAPs and guest addresses.
+    ///
+    /// Guests of the shared segment all live in one routing table, so two local
+    /// `/32`s route straight to each other and never reach the router that holds
+    /// the policy. Dropping that traffic keeps it off the node.
+    fn ensure_uplink_isolation(taps: &[String], addresses: &[Ipv4Addr]) -> Result<(), Report> {
+        Self::ensure_base_chain(
+            NFT_UPLINK_GUARD_CHAIN,
+            NfChainType::Filter,
+            NfHook::Prerouting,
+            UPLINK_GUARD_PRIORITY,
+        )?;
+
+        let ruleset = get_current_ruleset()
+            .wrap_err("failed to fetch nftables ruleset for uplink isolation")?;
+        let mut batch = NftBatch::new();
+        for rule in Self::rules_in_chain(ruleset.objects.as_ref(), NFT_UPLINK_GUARD_CHAIN) {
+            if rule.comment.as_deref() == Some(UPLINK_ISOLATION_COMMENT) {
+                Self::delete_nft_rule(&mut batch, rule);
+            }
+        }
+        if !(taps.is_empty() || addresses.is_empty()) {
+            batch.add(NfListObject::Rule(Self::uplink_isolation_rule(
+                taps, addresses,
+            )));
+        }
+        apply_ruleset(&batch.to_nftables()).wrap_err("failed to apply uplink isolation rules")?;
+        info!(taps = taps.len(), "updated uplink isolation");
+        Ok(())
+    }
+
     fn dnat_rule(vmid: Ulid, mapping: PortMapping, address: Ipv4Addr) -> NftRule<'static> {
         NftRule {
             family: NfFamily::IP,
@@ -2257,6 +2690,25 @@ impl Message<LookupNetwork> for NetworkAgentActor {
     }
 }
 
+impl Message<GetUplink> for NetworkAgentActor {
+    type Reply = GetUplinkReply;
+
+    async fn handle(
+        &mut self,
+        _msg: GetUplink,
+        _ctx: &mut Context<Self, Self::Reply>,
+    ) -> Self::Reply {
+        GetUplinkReply {
+            uplink: self.uplink.as_ref().map(|uplink| UplinkView {
+                interface: uplink.interface.clone(),
+                gateway: uplink.gateway,
+                pool: uplink.pool,
+                mtu: uplink.mtu,
+            }),
+        }
+    }
+}
+
 impl Message<AttachNic> for NetworkAgentActor {
     type Reply = Result<(), Report>;
 
@@ -2425,7 +2877,6 @@ impl Message<Status> for NetworkAgentActor {
 mod tests {
     use super::*;
     use crate::network::{NetworkState, VNI_RANGE};
-    use rtnetlink::packet_route::route::RouteAttribute;
     use std::net::Ipv6Addr;
 
     async fn routes_in_table(handle: &Handle, table_id: u32) -> Result<Vec<RouteMessage>, Report> {
@@ -2436,15 +2887,7 @@ mod tests {
         ] {
             let mut stream = handle.route().get(query).execute();
             while let Some(route) = stream.try_next().await? {
-                let table = route
-                    .attributes
-                    .iter()
-                    .find_map(|attribute| match attribute {
-                        RouteAttribute::Table(table) => Some(*table),
-                        _ => None,
-                    })
-                    .unwrap_or_else(|| u32::from(route.header.table));
-                if table == table_id {
+                if NetworkAgentActor::route_table_id(&route) == table_id {
                     routes.push(route);
                 }
             }
@@ -2468,6 +2911,7 @@ mod tests {
             fabric_reconciler: None,
             fabric: None,
             mesh: MeshPeers::default(),
+            uplink: None,
         };
         let handle = &actor.netlink_handle;
         let mut network = Network {
@@ -2548,6 +2992,7 @@ mod tests {
             }),
             dhcp_config: None,
             evpn: None,
+            uplink: None,
         };
         let network = Network {
             id: "sync-test".to_owned(),
@@ -2590,8 +3035,9 @@ mod tests {
                 vmid: "01ARZ3NDEKTSV4RRFFQ69G5FAV".parse()?,
                 network_id: network.id.clone(),
                 tap_name: "vmtap-test".to_owned(),
-                mac_address: None,
+                mac_address: "46:59:52:00:00:01".to_owned(),
                 address: Some("10.40.10.6".parse()?),
+                uplink: false,
             })
             .await
             .map_err(|error| eyre!("failed to attach test TAP: {error}"))?;
@@ -2620,6 +3066,162 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    #[ignore = "requires root and an isolated network namespace"]
+    async fn detach_brings_the_tap_down_before_its_guard_comes_off() -> Result<(), Report> {
+        use rtnetlink::LinkDummy;
+        use rtnetlink::packet_route::link::LinkFlags;
+
+        let network = Network {
+            id: "tap-transition".to_owned(),
+            subnet: "10.40.12.0/24".parse()?,
+            gateway: None,
+            provider: NetworkProvider::Routed,
+            state: Some(NetworkState { vni: 1002 }),
+            mtu: None,
+            bridge: None,
+            dhcp: None,
+            upstream: None,
+        };
+        let ensure = SyncNetwork {
+            manager_id: ActorId::new(1),
+            revision: 1,
+            owners_revision: 1,
+            update: NetworkUpdate::Ensure(network.clone()),
+            active_owner: Some(network.clone()),
+        };
+        let actor = NetworkAgentActor::spawn((NetworkConfig::default(), PathBuf::new()));
+        assert_eq!(actor.ask(ensure).await?.error, None);
+
+        let (connection, handle, _) = rtnetlink::new_connection()?;
+        let netlink = tokio::spawn(connection);
+        // Cloud Hypervisor creates the TAP up while booting the VM.
+        let tap = "vmtap-trans";
+        handle
+            .link()
+            .add(LinkDummy::new(tap).up().build())
+            .execute()
+            .await?;
+        let tap_index = lookup_link(&handle, tap)
+            .await?
+            .ok_or_else(|| eyre!("test TAP disappeared"))?
+            .header
+            .index;
+        let vmid: Ulid = "01ARZ3NDEKTSV4RRFFQ69G5FAV".parse()?;
+        let address: Ipv4Addr = "10.40.12.6".parse()?;
+        actor
+            .ask(AttachNic {
+                vmid,
+                network_id: network.id.clone(),
+                tap_name: tap.to_owned(),
+                mac_address: "46:59:52:00:00:02".to_owned(),
+                address: Some(address),
+                uplink: false,
+            })
+            .await
+            .map_err(|error| eyre!("failed to send AttachNic: {error}"))?;
+
+        let attached = lookup_link(&handle, tap)
+            .await?
+            .ok_or_else(|| eyre!("test TAP disappeared"))?;
+        assert!(
+            attached.header.flags.contains(LinkFlags::Up),
+            "a successfully attached TAP must be up"
+        );
+        assert!(
+            attached
+                .attributes
+                .iter()
+                .any(|attribute| matches!(attribute, LinkAttribute::Controller(_))),
+            "a successfully attached TAP must be enslaved"
+        );
+
+        actor
+            .ask(DetachNic {
+                vmid,
+                tap_name: tap.to_owned(),
+            })
+            .await
+            .map_err(|error| eyre!("failed to send DetachNic: {error}"))?;
+        let detached = lookup_link(&handle, tap)
+            .await?
+            .ok_or_else(|| eyre!("test TAP disappeared"))?;
+        assert!(
+            !detached.header.flags.contains(LinkFlags::Up),
+            "a detached TAP must be down so it cannot send unguarded traffic"
+        );
+        assert!(
+            !detached
+                .attributes
+                .iter()
+                .any(|attribute| matches!(attribute, LinkAttribute::Controller(_))),
+            "a detached TAP must not stay enslaved"
+        );
+
+        let ruleset = get_current_ruleset().wrap_err("failed to read the nftables ruleset")?;
+        let guard = format!("odorobo antispoof {tap} {address}");
+        assert!(
+            !NetworkAgentActor::rules_in_chain(ruleset.objects.as_ref(), NFT_NIC_GUARD_CHAIN)
+                .any(|rule| rule.comment.as_deref() == Some(guard.as_str())),
+            "detach must remove the anti-spoof rule"
+        );
+
+        // A TAP that vanished before its detach is already quiesced.
+        NetworkAgentActor::detach_tap(&handle, "vmtap-vanished").await?;
+
+        handle.link().del(tap_index).execute().await?;
+        actor.stop_gracefully().await?;
+        netlink.abort();
+        _ = netlink.await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires root and an isolated network namespace"]
+    async fn vm_route_retry_only_accepts_the_tap_that_owns_it() -> Result<(), Report> {
+        use rtnetlink::LinkDummy;
+
+        let (connection, handle, _) = rtnetlink::new_connection()?;
+        let netlink = tokio::spawn(connection);
+        let first = "vmtap-route-a";
+        let second = "vmtap-route-b";
+        for tap in [first, second] {
+            // Up: the kernel refuses a nexthop route via a down device.
+            handle
+                .link()
+                .add(LinkDummy::new(tap).up().build())
+                .execute()
+                .await?;
+        }
+        let first_index = lookup_link(&handle, first)
+            .await?
+            .ok_or_else(|| eyre!("missing {first}"))?
+            .header
+            .index;
+        let second_index = lookup_link(&handle, second)
+            .await?
+            .ok_or_else(|| eyre!("missing {second}"))?
+            .header
+            .index;
+        let address: Ipv4Addr = "192.0.2.10".parse()?;
+        let table_id = 4_242;
+
+        NetworkAgentActor::add_vm_route(&handle, first_index, first, address, table_id).await?;
+        NetworkAgentActor::add_vm_route(&handle, first_index, first, address, table_id).await?;
+        assert!(
+            NetworkAgentActor::add_vm_route(&handle, second_index, second, address, table_id)
+                .await
+                .is_err(),
+            "a second TAP must not take over an address that is already routed"
+        );
+
+        handle.link().del(first_index).execute().await?;
+        handle.link().del(second_index).execute().await?;
+        netlink.abort();
+        _ = netlink.await;
+        Ok(())
+    }
+
     #[test]
     fn legacy_network_maps_hostonly_nat_config() {
         let config = NetworkConfig {
@@ -2638,6 +3240,7 @@ mod tests {
                 upstream_iface: "enp4s0".to_owned(),
             }),
             evpn: None,
+            uplink: None,
         };
 
         let network = legacy_network(&config).expect("a legacy network");
@@ -2661,6 +3264,7 @@ mod tests {
                 gateway: "10.20.0.1".parse().unwrap(),
             }),
             evpn: None,
+            uplink: None,
         };
 
         let network = legacy_network(&config).expect("a legacy network");
@@ -2681,6 +3285,7 @@ mod tests {
                 upstream_iface: Some("enp4s0".to_owned()),
             }),
             evpn: None,
+            uplink: None,
         };
 
         let network = legacy_network(&config).expect("a legacy network");
@@ -2716,8 +3321,30 @@ mod tests {
             dhcp_config: None,
             network_mode: None,
             evpn: None,
+            uplink: None,
         };
 
         assert!(legacy_network(&config).is_none());
+    }
+
+    #[test]
+    fn isolation_rule_drops_traffic_between_uplink_taps() {
+        let taps = vec!["vmtap-00000001".to_owned(), "vmtap-00000002".to_owned()];
+        let addresses = vec![
+            "23.155.252.21".parse::<Ipv4Addr>().expect("an address"),
+            "23.155.252.22".parse::<Ipv4Addr>().expect("an address"),
+        ];
+        let mut batch = NftBatch::new();
+        batch.add(NfListObject::Rule(
+            NetworkAgentActor::uplink_isolation_rule(&taps, &addresses),
+        ));
+        let json = serde_json::to_string(&batch.to_nftables()).expect("a ruleset to serialize");
+
+        assert!(json.contains(NFT_UPLINK_GUARD_CHAIN));
+        assert!(json.contains(UPLINK_ISOLATION_COMMENT));
+        assert!(json.contains("vmtap-00000001") && json.contains("vmtap-00000002"));
+        assert!(json.contains("23.155.252.21") && json.contains("23.155.252.22"));
+        assert!(json.contains("iifname") && json.contains("daddr"));
+        assert!(json.contains("drop"));
     }
 }
