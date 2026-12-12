@@ -11,8 +11,8 @@ use tracing::{info, warn};
 use crate::ch_driver::actor::VMActor;
 use crate::messages::vm::{
     AgentListVMs, AgentListVMsReply, CreateVM, CreateVMReply, DeleteVM, DeleteVMReply,
-    GetConsoleHistory, GetConsoleHistoryReply, GetVMInfo, GetVMInfoReply, SendConsoleInput,
-    SendConsoleInputReply, ShutdownVM, ShutdownVMReply,
+    GetConsoleHistory, GetConsoleHistoryReply, GetVMInfo, GetVMInfoReply, GetWorkloadLogs,
+    GetWorkloadLogsReply, SendConsoleInput, SendConsoleInputReply, ShutdownVM, ShutdownVMReply,
 };
 use crate::messages::{Ping, Pong};
 use crate::utils::actor_names::vm_actor_id;
@@ -172,6 +172,24 @@ impl Message<GetConsoleHistory> for SchedulerActor {
     }
 }
 
+impl Message<GetWorkloadLogs> for SchedulerActor {
+    type Reply = Result<GetWorkloadLogsReply, Report>;
+
+    async fn handle(
+        &mut self,
+        msg: GetWorkloadLogs,
+        _ctx: &mut Context<Self, Self::Reply>,
+    ) -> Self::Reply {
+        let vm = RemoteActorRef::<VMActor>::lookup(vm_actor_id(msg.vmid)).await?;
+        tracing::trace!(?vm, vmid = %msg.vmid, "GetWorkloadLogs");
+        if let Some(vm) = vm {
+            Ok(vm.ask(&msg).await?)
+        } else {
+            Err(eyre!("VM not found"))
+        }
+    }
+}
+
 impl Message<SendConsoleInput> for SchedulerActor {
     type Reply = Result<SendConsoleInputReply, Report>;
 
@@ -207,9 +225,12 @@ impl Message<DeleteVM> for SchedulerActor {
         let vm = RemoteActorRef::<VMActor>::lookup(vm_actor_id(msg.vmid)).await?;
         tracing::trace!(?vm, "DeleteVM");
         if let Some(vm) = vm {
-            vm.tell(&msg).send()?;
+            let reply: DeleteVMReply = vm.ask(&msg).await?;
+            if let Some(error) = &reply.error {
+                return Err(eyre!("VM {} deletion failed: {error}", msg.vmid));
+            }
             self.remove_vm_intent(msg.vmid);
-            Ok(DeleteVMReply)
+            Ok(reply)
         } else {
             Err(eyre!("VM not found"))
         }
@@ -250,7 +271,11 @@ impl Message<GetVMInfo> for SchedulerActor {
         let vm = RemoteActorRef::<VMActor>::lookup(vm_actor_id(vmid)).await?;
 
         let Some(vm) = vm else {
-            return Ok(GetVMInfoReply { vmid, config: None });
+            return Ok(GetVMInfoReply {
+                vmid,
+                config: None,
+                observed: None,
+            });
         };
 
         Ok(vm.ask(&msg).await?)
