@@ -10,6 +10,7 @@ use tracing::info;
 
 use super::ConfigTransform;
 
+/// net://<id> -> TAP vmtap-<digest>.
 /// Rewrites odorobo-local network URI references into deterministic TAP device names.
 ///
 /// Expected input shape:
@@ -17,27 +18,19 @@ use super::ConfigTransform;
 ///
 /// Rewritten output:
 /// - `net.id = Some("net://<network_id>")`
-/// - `net.tap = Some("vmtap-<digest>")`
 ///
 /// This lets Cloud Hypervisor use a known TAP name instead of relying on runtime
 /// auto-generated TAP names, which are not reflected back in VM info reliably,
-/// while preserving the odorobo-local URI marker for later hook logic.
 ///
 /// Notes:
-/// - The TAP name is a stable digest of `(vmid, network_id)`, so it is unique per
-///   NIC and cannot collide by truncating either id.
 /// - We intentionally do not create the TAP device here yet; this transformer only
 ///   mutates the VM config into a host-specific concrete value.
-/// - The readable provenance lives in the interface alias the network actor stamps,
-///   `odorobo <vmid> <network_id>`.
 #[derive(Debug, Clone)]
 pub struct NetworkTransform;
 
 const NETWORK_URI_PREFIX: &str = "net://";
 const TAP_PREFIX: &str = "vmtap";
-/// Interface names are limited to `IFNAMSIZ`, including the terminating NUL byte.
 pub const MAX_IFNAME_LEN: usize = 15;
-/// Hex digits of the digest that fit after [`TAP_PREFIX`] within [`MAX_IFNAME_LEN`].
 const TAP_HASH_DIGITS: usize = MAX_IFNAME_LEN - TAP_PREFIX.len() - 1;
 
 impl ConfigTransform for NetworkTransform {
@@ -85,17 +78,13 @@ fn validate_network_id(network_id: &str) -> Result<()> {
     crate::network::validate_network_id(network_id).map_err(|err| eyre!(err.to_string()))
 }
 
-/// The `(vmid, network_id)` pair a TAP name is derived from: one TAP per NIC.
 #[derive(Hash)]
 struct TapIdentity<'a> {
     vmid: &'a str,
     network_id: &'a str,
 }
 
-/// Returns the deterministic TAP name for a VM's NIC on a network.
-///
-/// The name is a digest rather than the readable ids, because both ids can exceed
-/// the interface-name length and truncating them collides.
+/// Digest name: readable ids can exceed IFNAMSIZ and collide when truncated.
 pub fn deterministic_tap_name(vmid: &str, network_id: &str) -> String {
     // Fixed-key SipHash, so the name survives restarts and agent upgrades.
     let mut hasher = SipHasher13::new();

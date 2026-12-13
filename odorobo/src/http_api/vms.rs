@@ -103,7 +103,6 @@ async fn console_history(
     ))
 }
 
-/// The workload's own output: its stdin/stdout/stderr stream.
 async fn workload_logs(
     State(state): State<ActorRef<HTTPActor>>,
     Path(VmId(vmid)): Path<VmId>,

@@ -148,10 +148,7 @@ pub struct SchedulerActor {
     pub vm_actorid_ulid_map: AHashMap<ActorId, Ulid>,
     /// Canonical VM intent retained while a VM is reconciled or migrated.
     pub vm_manifests: AHashMap<Ulid, VmManifest>,
-    /// Process-local explicit-stop suppression; ownership discovery must not
-    /// turn retained stopped actors back into runnable intent.
     stopped_vms: AHashSet<Ulid>,
-    /// Deleted actor generations remain retired across explicit ID recreation.
     retired_vm_actors: AHashSet<ActorId>,
     /// Desired and observed VM placements; multiple entries allow migration.
     pub vm_placements: AHashMap<Ulid, Vec<VmPlacement>>,
@@ -167,9 +164,6 @@ pub struct SchedulerActor {
     agent_vm_index: AHashMap<ActorId, AHashSet<Ulid>>,
     /// Classifies linked actors so link-death cleanup affects the owning cache only.
     actor_kinds: AHashMap<ActorId, CachedActorKind>,
-    /// Network objects created through the manager API, keyed by network ID.
-    ///
-    /// Ephemeral process memory, not a durable source of truth.
     pub networks: AHashMap<String, Network>,
     network_sync: network_sync::NetworkSync,
     /// Background discovery and reconciliation task.

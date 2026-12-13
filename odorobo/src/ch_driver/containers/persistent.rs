@@ -1,5 +1,3 @@
-//! Persistent writable upper state, backed by a local directory or Ceph RBD.
-
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -17,17 +15,12 @@ use super::process::Tool;
 use super::{PERSISTENT_ROOTFS_ROOT, validate_vmid};
 use crate::manifest::RootfsMode;
 
-/// Pin metadata inside a persistent state directory: the base manifest digest
-/// this upper was created against, plus the backend and format version.
 const STATE_METADATA_FILE: &str = "rootfs-state.json";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum PersistentBackend {
-    /// Plain directory under `PERSISTENT_ROOTFS_ROOT` on the host filesystem.
-    /// No per-VM quota is enforced: a guest can fill that host filesystem
-    /// (typically /var). Use `Rbd` where guest writes must be bounded.
+    /// No write quota; use Rbd to bound guest writes.
     Local,
-    /// Per-VM Ceph RBD image whose fixed size bounds guest writes.
     Rbd,
 }
 
@@ -110,7 +103,6 @@ pub(super) fn match_rbd_head_device(
     Ok(None)
 }
 
-/// `rbd create --size` argument, canonicalised to MiB.
 pub(super) fn rbd_size() -> String {
     format!("{}M", policy().rbd_size.as_u64() / MIB)
 }
@@ -138,10 +130,6 @@ pub(super) async fn acquire_rootfs_lock(vmid: &str) -> Result<Arc<std::fs::File>
     Ok(Arc::new(file))
 }
 
-/// Keep command ownership outside the caller's cancellable future. Cleanup
-/// takes the same operation lock ([`Tool::ORDERED`]), so it cannot inspect or
-/// unmap before a cancelled acquisition has completed (or timed out, been
-/// killed and reaped).
 pub(super) async fn rbd_output(args: &[String]) -> Result<std::process::Output> {
     let mut command = Command::new("rbd");
     command.args(rbd_prefix_args()).args(args);
@@ -173,8 +161,7 @@ pub static RBD_RESERVATIONS: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashSet<String>>,
 > = std::sync::LazyLock::new(Default::default);
 
-// None = command started but device not yet established; absence of a key =
-// never acquired (including explicit preflight rejection).
+// Present = started, device pending; absent = never acquired.
 pub(super) static RBD_STAGING_IMAGES: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>,
 > = std::sync::LazyLock::new(Default::default);
@@ -249,12 +236,8 @@ pub(super) async fn mount_persistent_state_inner(vmid: &str) -> Result<(PathBuf,
     let created = if rbd_image_exists(&image).await? {
         false
     } else {
-        // Publish the final VM identity only after its provisioning phase is
-        // durable in RBD metadata. A crash before publication cannot turn a
-        // blank image into an apparently established VM volume.
+        // Publish identity only after RBD metadata is durable.
         let staging_image = format!("{image}-initializing-{}", ulid::Ulid::generate());
-        // Record before the command: timeout/transport failure can still leave
-        // the created volume. Reconciliation checks existence before removal.
         RBD_STAGING_IMAGES
             .lock()
             .unwrap()
@@ -276,8 +259,6 @@ pub(super) async fn mount_persistent_state_inner(vmid: &str) -> Result<(PathBuf,
                 String::from_utf8_lossy(&create.stderr).trim()
             );
         }
-        // A volume may exist before its first mapping/formatting succeeds.
-        // Keep this provisioning phase on the volume, not node-local state.
         let phase = rbd_output(&[
             "image-meta".into(),
             "set".into(),
@@ -487,8 +468,6 @@ pub(super) async fn prepare_upper(
     mode: RootfsMode,
     manifest_digest: &str,
 ) -> Result<UpperState> {
-    // Only a persistent root keeps its writable layer on the host: a read-only
-    // root has none, and an ephemeral root's upper is a guest-side tmpfs.
     if mode != RootfsMode::Persistent {
         return Ok(UpperState {
             upper: None,
@@ -542,9 +521,6 @@ pub(super) async fn prepare_upper(
     })
 }
 
-/// Manifest digest pinned by an existing persistent state, if one is readable.
-/// An RBD volume exposes its state only while mapped; callers fall back to the
-/// tag when there is no pin.
 pub(super) async fn pinned_manifest_digest(vmid: &str) -> Result<Option<String>> {
     validate_vmid(vmid)?;
     read_pinned_digest(&Path::new(PERSISTENT_ROOTFS_ROOT).join(vmid)).await
@@ -580,12 +556,7 @@ fn validate_manifest_digest(digest: &str) -> Result<()> {
     Ok(())
 }
 
-/// Manifest digests pinned by persistent upper state metadata.
-///
-/// Local backends keep the metadata on the host filesystem. An RBD volume
-/// exposes it only while attached, so an unmapped RBD base relies on its VM
-/// actor retaining the digest instead; GC treats a readable pin as
-/// authoritative and fails rather than guessing when one is unreadable.
+/// Unmapped RBD pins rely on the VM actor; unreadable pin fails GC.
 pub(super) async fn pinned_base_digests() -> Result<Vec<String>> {
     pinned_base_digests_in(Path::new(PERSISTENT_ROOTFS_ROOT)).await
 }
@@ -610,8 +581,6 @@ pub(super) async fn release_persistent_backend(
     rbd_image: Option<&str>,
 ) -> Result<()> {
     if state_mount.is_none() && rbd_image.is_none() {
-        // Nothing to release: don't queue ephemeral/read-only teardown behind
-        // another VM's long persistent attach (mkfs/e2fsck).
         return Ok(());
     }
     let _guard = PERSISTENT_OPERATIONS.lock().await;
@@ -665,7 +634,6 @@ pub(super) async fn release_persistent_backend_inner(
     Ok(())
 }
 
-/// Remove persistent upper state only from the explicit `DeleteVM` path.
 pub async fn delete_persistent_rootfs(vmid: &str) -> Result<()> {
     let _operations = PERSISTENT_OPERATIONS.lock().await;
     validate_vmid(vmid)?;
@@ -762,7 +730,6 @@ mod tests {
         )
         .await
         .unwrap();
-        // An unmapped RBD mountpoint or unused state dir has no metadata.
         tokio::fs::create_dir_all(dir.join("01arz3ndektsv4rrffq69g5faw"))
             .await
             .unwrap();
@@ -803,9 +770,6 @@ mod tests {
         );
     }
 
-    /// Exercises the product's Ceph RBD persistence helpers against a unique
-    /// disposable image. Run only in the privileged `.local/dev` Odorobo
-    /// container with `ODOROBO_ROOTFS_BACKEND=rbd` and a small test size.
     #[tokio::test]
     #[ignore = "requires privileged RBD access; uses and deletes a uniquely named disposable image"]
     async fn rbd_persistent_upper_cold_reattach_and_delete() {

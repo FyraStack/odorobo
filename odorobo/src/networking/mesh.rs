@@ -1,5 +1,3 @@
-//! Off-actor VTEP discovery and actor-owned EVPN peer retention.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 use std::time::Duration;
@@ -133,9 +131,6 @@ impl PeerDiscovery {
         }
     }
 
-    /// Looks up the network actors and retains the ones not seen before.
-    ///
-    /// Returns the lookup errors and whether the lookup stream finished.
     #[tracing::instrument(level = "debug", skip(self), fields(?local_actor_id))]
     async fn discover(&mut self, local_actor_id: ActorId) -> (Vec<String>, bool) {
         let mut lookup = RemoteActorRef::<NetworkAgentActor>::lookup_all(NETWORK);
@@ -164,7 +159,6 @@ impl PeerDiscovery {
         (discovered.errors, discovered.complete)
     }
 
-    /// Peers whose retry backoff has expired, starting at the resume point.
     fn peers_due(&self, now: Instant) -> Vec<RemoteActorRef<NetworkAgentActor>> {
         let mut actors: Vec<_> = self
             .known
@@ -187,7 +181,6 @@ impl PeerDiscovery {
         actors
     }
 
-    /// Applies a probe pass to the retained peers and reports which ones it covered.
     fn apply_results(&mut self, results: &ProbeResults, now: Instant) -> BTreeSet<ActorId> {
         for observation in &results.observations {
             if let Some(retained) = self.known.get_mut(&observation.actor_id) {

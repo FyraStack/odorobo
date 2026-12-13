@@ -121,13 +121,24 @@ impl Actor for AgentActor {
         Ok(Self {
             vcpus: u32::try_from(sys.cpus().len()).unwrap_or(u32::MAX),
             memory: ByteSize::b(sys.total_memory()),
+            metadata: ObjectMetadata {
+                labels: args
+                    .labels
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+                annotations: args
+                    .annotations
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+            },
             config: args,
             vms: AHashMap::new(),
             used_vcpus: 0,
             used_memory_bytes: 0,
             membership_revision: 0,
             status_history: StatusChangeHistory::new(),
-            metadata: ObjectMetadata::default(),
         })
     }
 
@@ -249,8 +260,7 @@ impl Message<MigrateVMReceive> for AgentActor {
         ctx: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
         let vmid = msg.vmid;
-        // Reject unsupported OCI receive and occupied identities before any
-        // spawning, registry changes or inventory mutation.
+        // Reject before any spawn or inventory mutation.
         if msg.config.desired.rootfs.is_some()
             || self.vms.contains_key(&vmid)
             || Self::lookup_vm_actor(vmid).await.is_some()
@@ -299,8 +309,7 @@ impl Message<MigrateVMReceive> for AgentActor {
     }
 }
 
-/// Drop a deleted VM from inventory, but only if it is still the same actor
-/// (a newer create may have replaced it while the delete was in flight).
+/// Forget only if this actor is still current (id-reuse race).
 struct ForgetDeletedVM {
     vmid: Ulid,
     actor_id: ActorId,
@@ -324,8 +333,7 @@ impl Message<ForgetDeletedVM> for AgentActor {
     }
 }
 
-// Delete and shutdown queue behind the VM actor's own mailbox, which may be
-// running a minutes-long StartVM; wait for them off the agent mailbox.
+// Delegate: StartVM may run for minutes.
 #[remote_message]
 impl Message<DeleteVM> for AgentActor {
     type Reply = DelegatedReply<DeleteVMReply>;
@@ -341,8 +349,7 @@ impl Message<DeleteVM> for AgentActor {
         ctx.spawn(async move {
             match actor_ref.ask(msg.clone()).await {
                 Ok(reply) if reply.error.is_none() => {
-                    // Update inventory before replying so a follow-up create
-                    // for this VM id never sees the deleted actor.
+                    // Forget before replying, or a recreate sees the dead actor.
                     let forget = ForgetDeletedVM {
                         vmid: msg.vmid,
                         actor_id: actor_ref.id(),
@@ -442,12 +449,7 @@ impl Message<AgentListVMs> for AgentActor {
     }
 }
 
-/// Reclaims repository space after protecting every image still in use.
-///
-/// VM digests are gathered while the repository write guard is held, so an
-/// image that already mounted is never missed and one that is still importing
-/// is protected by its own guard. Persistent upper state pins its base digest
-/// independently of any VM actor.
+/// GC: digests gathered under the write guard.
 #[remote_message]
 impl Message<CollectRepositoryGarbage> for AgentActor {
     type Reply = DelegatedReply<CollectRepositoryGarbageReply>;
@@ -593,7 +595,6 @@ impl Message<GetAgentStatus> for AgentActor {
     }
 }
 
-/// Applies a network object's desired state on this agent's network actor.
 #[remote_message]
 impl Message<EnsureNetwork> for AgentActor {
     type Reply = EnsureNetworkReply;
@@ -625,7 +626,6 @@ impl Message<EnsureNetwork> for AgentActor {
     }
 }
 
-/// Removes a network object from this agent's network actor.
 #[remote_message]
 impl Message<RemoveNetwork> for AgentActor {
     type Reply = RemoveNetworkReply;

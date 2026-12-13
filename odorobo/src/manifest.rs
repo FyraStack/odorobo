@@ -4,10 +4,11 @@
 //! The manifest is the provider-neutral desired state exchanged with Odorobo;
 //! provider-specific configuration is produced by the driver.
 
-use std::{collections::BTreeMap, collections::BTreeSet, path::Path};
+use std::{collections::BTreeMap, collections::BTreeSet, hash::Hasher, path::Path};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize, de::Error as DeError};
+use siphasher::sip::SipHasher13;
 use thiserror::Error;
 use tracing::trace;
 use ulid::Ulid;
@@ -20,6 +21,9 @@ use crate::ports::PortMapping;
 /// driver may translate one manifest version into a different provider API
 /// shape, while callers continue to exchange the same Odorobo-level intent.
 pub const MANIFEST_VERSION: u32 = 1;
+
+/// Locally administered unicast prefix (`FYR`) of the guest MACs odorobo derives.
+pub const FYRA_OUI: [u8; 3] = [0x46, 0x59, 0x52];
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ManifestError {
@@ -46,10 +50,14 @@ pub enum ManifestError {
 
     #[error("network {0} must define an id")]
     NetworkWithoutId(usize),
+    #[error("network {0} joins the uplink and needs a static address")]
+    UplinkNicWithoutAddress(usize),
+    #[error("network {0} joins the uplink, which requires an OCI rootfs")]
+    UplinkNicRequiresRootfs(usize),
+    #[error("network {0} joins the uplink and cannot publish ports")]
+    UplinkNicWithPorts(usize),
     #[error("network {0} publishes ports, which requires an OCI rootfs")]
     PortForwardingRequiresRootfs(usize),
-    #[error("network {0} publishes ports but has no mac_address")]
-    PortForwardingWithoutMac(usize),
     #[error("host port {0} is published more than once")]
     DuplicatePublishedPort(u16),
     #[error("cloud-init user-data and meta-data must be supplied together")]
@@ -133,10 +141,7 @@ pub struct DesiredState {
     /// The order of this array determines boot device order.
     #[serde(default)]
     pub storage: Vec<Storage>,
-    /// Container root filesystem: an OCI image materialized on the node and
-    /// served to the guest over virtiofs. The agent supervises virtiofsd and
-    /// boots the microVM kernel with an initramfs whose PID 1 mounts the share
-    /// (issues #112/#113). Storage-backed VMs leave this unset.
+    /// OCI rootfs over virtiofs; unset for storage-backed VMs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rootfs: Option<Rootfs>,
     #[serde(default)]
@@ -162,8 +167,6 @@ impl DesiredState {
         self.validate_storage()?;
         self.validate_networks()?;
         trace!(present = self.rootfs.is_some(), "validating rootfs");
-        // A virtiofs rootfs needs an image to serve; an empty reference would
-        // only fail later at pull time with a worse error.
         if self
             .rootfs
             .as_ref()
@@ -316,14 +319,23 @@ impl DesiredState {
             if nic.id.trim().is_empty() {
                 return Err(ManifestError::NetworkWithoutId(index));
             }
+            if nic.uplink {
+                if nic.address.is_none() {
+                    return Err(ManifestError::UplinkNicWithoutAddress(index));
+                }
+                if self.rootfs.is_none() {
+                    return Err(ManifestError::UplinkNicRequiresRootfs(index));
+                }
+                if !nic.ports.is_empty() {
+                    return Err(ManifestError::UplinkNicWithPorts(index));
+                }
+                continue;
+            }
             if nic.ports.is_empty() {
                 continue;
             }
             if self.rootfs.is_none() {
                 return Err(ManifestError::PortForwardingRequiresRootfs(index));
-            }
-            if nic.mac_address.is_none() {
-                return Err(ManifestError::PortForwardingWithoutMac(index));
             }
             for port in &nic.ports {
                 if !published_ports.insert((port.protocol, port.host)) {
@@ -367,19 +379,14 @@ pub struct Storage {
     pub read_only: bool,
 }
 
-/// OCI image used as the guest root filesystem over virtiofs.
-/// The immutable composefs base is shared; all writable state is private per VM.
+/// OCI image as the guest root, over virtiofs.
 #[derive(Clone, Debug, Default, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Rootfs {
-    /// OCI image reference understood by `skopeo copy`.
     pub oci: String,
-    /// Write and lifecycle policy for this VM's root filesystem.
     #[serde(default)]
     pub mode: RootfsMode,
-    /// Attach the workload's stdin to the VM's workload console. Off by
-    /// default: a container that probes stdin for interactivity sees it
-    /// closed, which is what non-interactive workloads expect.
+    /// Attach stdin to the workload console (default off).
     #[serde(default)]
     pub stdin: bool,
     /// Replace the image's entrypoint for this VM. An empty list clears it.
@@ -473,6 +480,31 @@ pub struct Nic {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(with = "Vec<String>")]
     pub ports: Vec<PortMapping>,
+    /// Attaches this NIC to the node's public uplink instead of a network.
+    #[serde(default)]
+    pub uplink: bool,
+}
+
+impl Nic {
+    /// Returns the requested guest MAC, else a stable one derived from the VM and network ids.
+    #[must_use]
+    pub fn mac(&self, vmid: Ulid) -> String {
+        self.mac_address
+            .clone()
+            .unwrap_or_else(|| derived_mac(vmid, &self.id))
+    }
+}
+
+fn derived_mac(vmid: Ulid, network_id: &str) -> String {
+    // Explicit bytes, not `Hash`: the fixed-width VM id keeps the input prefix-free.
+    let mut hasher = SipHasher13::new();
+    hasher.write(&vmid.to_bytes());
+    hasher.write(network_id.as_bytes());
+    let digest = hasher.finish().to_le_bytes();
+    let mut mac = [0_u8; 6];
+    mac[..3].copy_from_slice(&FYRA_OUI);
+    mac[3..].copy_from_slice(&digest[..3]);
+    mac.map(|byte| format!("{byte:02x}")).join(":")
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
@@ -868,6 +900,7 @@ mod tests {
             mac_address: Some("02:00:00:00:00:01".to_owned()),
             address: None,
             ports: vec!["8080:80".parse().expect("valid mapping")],
+            uplink: false,
         });
         assert_eq!(
             manifest.validate(),
@@ -901,10 +934,69 @@ mod tests {
         manifest.desired.networks[0]
             .ports
             .push("8080:80".parse().expect("valid mapping"));
+        assert_eq!(manifest.validate(), Ok(()));
+    }
+
+    #[test]
+    fn validates_uplink_nics() {
+        let mut manifest = minimal_manifest();
+        manifest.desired.networks.push(Nic {
+            id: "public".to_owned(),
+            address: Some("144.225.80.11".parse().expect("valid address")),
+            uplink: true,
+            ..Default::default()
+        });
         assert_eq!(
             manifest.validate(),
-            Err(ManifestError::PortForwardingWithoutMac(0))
+            Err(ManifestError::UplinkNicRequiresRootfs(0))
         );
+
+        manifest.desired.rootfs = Some(crate::manifest::Rootfs {
+            oci: "docker://registry.fedoraproject.org/fedora:latest".to_owned(),
+            mode: RootfsMode::ReadOnly,
+            stdin: false,
+            entrypoint: None,
+            cmd: None,
+        });
+        assert_eq!(manifest.validate(), Ok(()));
+
+        manifest.desired.networks[0]
+            .ports
+            .push("8080:80".parse().expect("valid mapping"));
+        assert_eq!(
+            manifest.validate(),
+            Err(ManifestError::UplinkNicWithPorts(0))
+        );
+
+        manifest.desired.networks[0].ports.clear();
+        manifest.desired.networks[0].address = None;
+        assert_eq!(
+            manifest.validate(),
+            Err(ManifestError::UplinkNicWithoutAddress(0))
+        );
+    }
+
+    #[test]
+    fn nic_without_a_mac_gets_a_stable_locally_administered_one() {
+        let vmid = Ulid::from_string("01ARZ3NDEKTSV4RRFFQ69G5FAV").expect("valid ulid");
+        let other_vmid = Ulid::from_string("01KPB9AMVWXC2D1PF4W6E7MHWT").expect("valid ulid");
+        let nic = |id: &str| Nic {
+            id: id.to_owned(),
+            ..Default::default()
+        };
+
+        let mac = nic("vmnet1").mac(vmid);
+        assert_eq!(mac, nic("vmnet1").mac(vmid));
+        assert!(mac.starts_with("46:59:52:"));
+        assert_eq!(mac.len(), 17);
+        assert_ne!(mac, nic("vmnet2").mac(vmid));
+        assert_ne!(mac, nic("vmnet1").mac(other_vmid));
+
+        let requested = Nic {
+            mac_address: Some("02:00:00:00:00:01".to_owned()),
+            ..nic("vmnet1")
+        };
+        assert_eq!(requested.mac(vmid), "02:00:00:00:00:01");
     }
 
     #[test]

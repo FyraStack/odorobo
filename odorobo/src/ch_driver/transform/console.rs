@@ -6,16 +6,10 @@ use crate::ch_driver::{CONSOLE_SOCKET_FILE_NAME, VMInstance, WORKLOAD_CONSOLE_SO
 
 use super::ConfigTransform;
 
-/// Which guest consoles a VM gets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConsoleLayout {
-    /// One console on the 16550 UART, the only console a disk VM's own kernel
-    /// is likely to use.
     SerialOnly,
-    /// Kernel and init logs on the serial console, the workload's
-    /// stdin/stdout/stderr on the virtio console.
     SplitWorkloadConsole,
-    /// Everything on the virtio console, with no serial console at all.
     VirtioOnly,
 }
 

@@ -1,5 +1,4 @@
-//! External tool execution with bounded output, timeouts, and process-group
-//! cleanup that survives caller cancellation.
+//! Bounded external-tool execution.
 
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -20,8 +19,7 @@ pub(super) fn set_child_file_size_limit(command: &mut Command, limit_bytes: u64)
     let limit: libc::rlim_t = limit_bytes
         .try_into()
         .map_err(|_| eyre!("file size limit exceeds RLIMIT_FSIZE"))?;
-    // SAFETY: the child hook calls only setrlimit before exec and captures a
-    // plain scalar; it does not access Tokio state or allocate in the child.
+    // SAFETY: hook only calls setrlimit with a plain scalar.
     unsafe {
         command.as_std_mut().pre_exec(move || {
             let limits = libc::rlimit {
@@ -37,14 +35,9 @@ pub(super) fn set_child_file_size_limit(command: &mut Command, limit_bytes: u64)
     Ok(())
 }
 
-/// Held by every [`Tool::ORDERED`] command for its whole lifetime, including
-/// after a cancelled caller has gone. Teardown takes it as a barrier so it can
-/// never inspect mounts or RBD mappings before an in-flight change completes.
+/// Serializes ordered tools, incl. after caller cancellation.
 pub(super) static TOOL_OPERATIONS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// How an external tool runs. Every tool runs in its own process group inside
-/// a detached task that owns the child, so a cancelled caller cannot orphan
-/// it; on timeout the whole group is killed and the child reaped first.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Tool {
     timeout: Duration,
@@ -52,23 +45,17 @@ pub(super) struct Tool {
 }
 
 impl Tool {
-    /// Mount table and RBD mapping changes (and RBD state reads that must
-    /// observe them): serialized on [`TOOL_OPERATIONS`] with a short timeout.
+    /// Mounts/RBD changes; serialized on TOOL_OPERATIONS.
     pub(super) const ORDERED: Self = Self {
         timeout: Duration::from_secs(120),
         serialize: true,
     };
-    /// Work that scales with data size (composefs builds, fs-verity, mkfs,
-    /// fsck). Callers order it with their own locks; it must never stall
-    /// other VMs' mount/RBD teardown. The generous deadline only catches a
-    /// wedged tool (which would otherwise hold its caller's lock forever);
-    /// data volume is already bounded by the node size limits.
+    /// Bulk work (builds, verity, fsck); long deadline, own ordering.
     pub(super) const BULK: Self = Self {
         timeout: Duration::from_hours(1),
         serialize: false,
     };
 
-    /// Unserialized command with a deadline, for queries.
     pub(super) const fn bounded(timeout: Duration) -> Self {
         Self {
             timeout,
@@ -76,8 +63,6 @@ impl Tool {
         }
     }
 
-    /// Run with piped stdout/stderr. Waiting for pipe EOF also waits for
-    /// helper descendants that inherited them.
     pub(super) async fn output(self, mut command: Command) -> Result<std::process::Output> {
         command
             .stdout(std::process::Stdio::piped())
@@ -85,13 +70,11 @@ impl Tool {
         self.own(command, Child::wait_with_output).await
     }
 
-    /// Run with the caller's stdio configuration.
     pub(super) async fn status(self, command: Command) -> Result<std::process::ExitStatus> {
         self.own(command, |mut child| async move { child.wait().await })
             .await
     }
 
-    /// Run `program args.. extra..`, failing on a non-zero exit; returns stdout.
     pub(super) async fn run(
         self,
         program: &str,
@@ -147,8 +130,7 @@ impl Tool {
             if let Ok(result) = tokio::time::timeout(self.timeout, &mut wait).await {
                 return result.wrap_err("external tool operation failed");
             }
-            // SAFETY: child is still owned by the pinned wait future and
-            // unreaped; its PID cannot be reused before that future ends.
+            // SAFETY: child unreaped, so its pid can't be reused yet.
             unsafe { libc::killpg(i32::try_from(pid)?, libc::SIGKILL) };
             _ = wait.await;
             bail!(
@@ -175,8 +157,6 @@ mod tests {
         wait_for_path(&base.join("pid")).await;
         caller.abort();
         _ = caller.await;
-        // Reconciliation must wait for the detached owned command, then sees
-        // its effects; no mapping can appear after cleanup has inspected them.
         let guard = TOOL_OPERATIONS.lock().await;
         assert!(base.join("mapped").exists());
         let pid: u32 = std::fs::read_to_string(base.join("pid"))
@@ -211,7 +191,6 @@ mod tests {
         let pid = std::fs::read_to_string(base.join("pid")).unwrap();
         let stat =
             std::fs::read_to_string(format!("/proc/{}/stat", pid.trim())).unwrap_or_default();
-        // The orphaned descendant is either gone or a zombie awaiting init.
         assert!(
             stat.is_empty() || stat.contains(") Z "),
             "descendant survived: {stat}"

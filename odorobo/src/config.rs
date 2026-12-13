@@ -70,7 +70,6 @@ const fn default_evpn_asn() -> u32 {
 pub struct EvpnConfig {
     /// Underlay network; this node's VTEP is its one local address inside it.
     pub underlay: Ipv4Net,
-    /// BGP autonomous system shared by the fabric.
     #[serde(default = "default_evpn_asn")]
     pub asn: u32,
 }
@@ -82,6 +81,20 @@ pub struct NetworkConfig {
     pub network_mode: Option<NetworkMode>,
     /// Without it, routed networks stay node-local VRFs.
     pub evpn: Option<EvpnConfig>,
+    /// Public uplink; without it no guest can join one.
+    pub uplink: Option<UplinkConfig>,
+}
+
+/// EVPN fabric membership for routed networks.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct UplinkConfig {
+    /// Interface facing the upstream router, already on the public segment.
+    pub interface: String,
+    /// Addresses guests may take; the node answers for them with proxy ARP.
+    pub pool: Ipv4Net,
+    pub gateway: Ipv4Addr,
+    #[serde(default)]
+    pub mtu: Option<u16>,
 }
 
 /// L3 routing configuration for guests
@@ -113,11 +126,7 @@ pub enum NetworkMode {
         subnet: Ipv4Net,
         gateway: Ipv4Addr,
     },
-    /// Node-local routed network.
-    ///
-    /// One VRF on this node with the gateway on every guest TAP and each guest
-    /// keeping its own address. Nothing is announced to the EVPN fabric, and
-    /// guests need a static address (there is no DHCP).
+    /// Node-local VRF; guests need static addresses.
     NodeVrf {
         subnet: Ipv4Net,
         /// Defaults to the first host address of `subnet`.
@@ -125,8 +134,7 @@ pub enum NetworkMode {
         gateway: Option<Ipv4Addr>,
         #[serde(default)]
         mtu: Option<u16>,
-        /// Masquerade guest traffic onto this interface; without it the
-        /// network only routes between its own guests and the host.
+        /// Masquerade egress; without it guests only reach the host network.
         #[serde(default)]
         upstream_iface: Option<String>,
     },
@@ -276,6 +284,7 @@ mod tests {
                     upstream_iface: "test0".to_owned(),
                 }),
                 evpn: None,
+                uplink: None,
             },
             ..Default::default()
         };

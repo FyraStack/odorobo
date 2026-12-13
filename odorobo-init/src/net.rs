@@ -1,9 +1,4 @@
-//! Static interface configuration over rtnetlink.
-//!
-//! The host cannot hand a guest `/32` through the kernel `ip=` parameter (its
-//! netmask shares `INADDR_NONE` with "unset") and the kernel takes no IPv6
-//! there at all, so the config document carries the interface setup instead and
-//! the init applies it: link up, addresses with prefixes, default route.
+//! Static NIC config via rtnetlink; kernel ip= can't carry /32 or IPv6.
 
 use std::ffi::CString;
 use std::fs;
@@ -11,7 +6,6 @@ use std::io;
 use std::net::IpAddr;
 use std::os::fd::RawFd;
 
-/// One interface's static configuration, matched to a device by MAC address.
 #[derive(Debug, Clone)]
 pub struct InterfaceConfig {
     pub mac: String,
@@ -20,7 +14,6 @@ pub struct InterfaceConfig {
     pub mtu: Option<u32>,
 }
 
-/// An address with its prefix length, `10.40.10.7/24` or `fd42:40:10::7/64`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Address {
     pub ip: IpAddr,
@@ -83,7 +76,6 @@ const RTA_DST: u16 = 1;
 const RTA_OIF: u16 = 4;
 const RTA_GATEWAY: u16 = 5;
 
-/// Applies the host's interface configuration; a missing device is an error.
 pub fn configure(interfaces: &[InterfaceConfig]) -> io::Result<()> {
     if interfaces.is_empty() {
         return Ok(());
@@ -125,7 +117,6 @@ pub fn configure(interfaces: &[InterfaceConfig]) -> io::Result<()> {
     Ok(())
 }
 
-/// EEXIST means the kernel already has that address or route: desired state.
 fn ignore_existing(result: io::Result<()>) -> io::Result<()> {
     match result {
         Err(err) if err.raw_os_error() == Some(libc::EEXIST) => Ok(()),
@@ -133,7 +124,6 @@ fn ignore_existing(result: io::Result<()>) -> io::Result<()> {
     }
 }
 
-/// Whether a route to `gateway` already follows from a configured prefix.
 fn gateway_is_on_link(gateway: IpAddr, addresses: &[Address]) -> bool {
     match gateway {
         IpAddr::V4(gateway) => addresses.iter().any(|address| match address.ip {
@@ -214,7 +204,6 @@ struct RtMsg {
     flags: u32,
 }
 
-/// The address-family byte netlink messages carry.
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
@@ -304,8 +293,7 @@ fn route_message(index: u32, destination: Option<Address>, gateway: Option<IpAdd
     let family = match (destination, gateway) {
         (Some(destination), _) => family_of(destination.ip),
         (None, Some(gateway)) => family_of(gateway),
-        // The kernel only needs the family for the default route, and that
-        // route always has a gateway in this code.
+        // Family only matters for the default route, which always has a gateway.
         (None, None) => family(libc::AF_INET),
     };
     let header = RtMsg {
@@ -335,9 +323,7 @@ fn route_message(index: u32, destination: Option<Address>, gateway: Option<IpAdd
     message(RTM_NEWROUTE, NLM_F_CREATE | NLM_F_REPLACE, &body)
 }
 
-/// Reads a `#[repr(C)]` plain-data struct as bytes.
-///
-/// SAFETY: `T` must contain no padding and no pointers.
+// SAFETY: `T` must contain no padding and no pointers.
 const unsafe fn bytes_of<T>(value: &T) -> &[u8] {
     // SAFETY: the caller guarantees the type is plain data.
     unsafe {
@@ -363,8 +349,7 @@ impl Socket {
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
-        // SAFETY: `nl_family` is the only field that must be set; the padding
-        // and pid/groups fields are valid as zero for a request socket.
+        // SAFETY: only nl_family must be set; rest zero is valid.
         let mut address: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
         address.nl_family = u16::from(family(libc::AF_NETLINK));
         let length =

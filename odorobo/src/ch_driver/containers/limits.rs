@@ -1,5 +1,3 @@
-//! Node rootfs policy: bounded sizes read once from the agent config.
-
 use std::sync::OnceLock;
 
 use bytesize::ByteSize;
@@ -10,8 +8,6 @@ use stable_eyre::{
 
 use crate::config::Config;
 
-/// A bounded byte size with its default. `key` names the config field for
-/// error messages.
 pub(super) struct Limit {
     key: &'static str,
     default: ByteSize,
@@ -67,8 +63,6 @@ const RUN_SCRATCH: Limit = Limit::new(
     ByteSize::mib(1),
     ByteSize::gib(2),
 );
-/// Bounds the guest-side tmpfs behind an ephemeral root's writable `OverlayFS`
-/// upper; the host passes the size to the guest init.
 const EPHEMERAL_UPPER: Limit = Limit::new(
     "rootfs_ephemeral_size",
     ByteSize::gib(1),
@@ -82,7 +76,6 @@ const VARTMP_SCRATCH: Limit = Limit::new(
     ByteSize::gib(2),
 );
 
-/// Node policy for OCI rootfs handling, parsed once at startup.
 #[derive(Clone, Debug)]
 pub struct RootfsLimits {
     pub max_compressed_bytes: ByteSize,
@@ -104,8 +97,7 @@ impl RootfsLimits {
             run_scratch: RUN_SCRATCH.resolve(config.rootfs_run_size)?,
             vartmp_scratch: VARTMP_SCRATCH.resolve(config.rootfs_vartmp_size)?,
             ephemeral_upper: EPHEMERAL_UPPER.resolve(config.rootfs_ephemeral_size)?,
-            // Test builds always allow local transports so fixtures can use
-            // `oci:<layout>:tag` refs without touching the process environment.
+            // Test builds allow local transports for oci: fixtures.
             allow_local_transports: cfg!(test)
                 || config.rootfs_allow_local_transports.unwrap_or(false),
         })
@@ -128,7 +120,6 @@ impl Default for RootfsLimits {
 
 static POLICY: OnceLock<RootfsLimits> = OnceLock::new();
 
-/// Install the process-wide policy parsed from `Config`.
 pub fn install(limits: RootfsLimits) -> Result<()> {
     POLICY
         .set(limits)
