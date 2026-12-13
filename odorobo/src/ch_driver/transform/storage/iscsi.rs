@@ -53,8 +53,7 @@ impl ISCSITarget {
             .output()
             .await
             .map_err(|e| eyre!("Failed to execute iscsiadm command: {e}"))?;
-        // open-iscsi exit 21 means no matching session: failed login may
-        // legitimately leave nothing to detach.
+        // Exit 21 = no session; nothing to detach.
         if !output.status.success() && output.status.code() != Some(21) {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(eyre!("iscsiadm logout failed: {stderr}"));
@@ -229,8 +228,6 @@ impl StorageDriver for ISCSIStorage {
             },
         );
         let result = target.attach().await;
-        // Discover sessions even on partial login failure while the global
-        // acquisition/release lock excludes competing VM backend instances.
         let ids = sessions(&target).await?;
         self.owned.lock().await.get_mut(uri.as_str()).unwrap().ids = Some(ids);
         result
@@ -242,8 +239,7 @@ impl StorageDriver for ISCSIStorage {
             return Ok(());
         };
         let current = sessions(&ownership.target).await?;
-        // Pending discovery must be reconciled, never mistaken for no owned
-        // session. A failed query preserves this pending token for retry.
+        // Pending discovery isn't 'no session'; keep the token for retry.
         let ids = ownership.ids.get_or_insert_with(|| current.clone());
         while let Some(id) = ids.last().copied() {
             if current.contains(&id) {

@@ -156,8 +156,7 @@ impl SchedulerActor {
                 .is_some_and(|entries| entries.iter().any(|entry| entry.actor_ref.is_some()))
     }
 
-    /// Explicit stop/delete suppression is established before removing intent,
-    /// so a response queued while forwarding cannot resurrect the VM.
+    /// Suppress before removing intent, so queued replies can't resurrect it.
     pub(super) fn suppress_vm_intent(&mut self, vmid: Ulid) {
         self.stopped_vms.insert(vmid);
         self.remove_vm_intent(vmid);
@@ -186,8 +185,7 @@ impl SchedulerActor {
         );
         self.vm_actorid_ulid_map
             .retain(|_, mapped_vmid| *mapped_vmid != vmid);
-        // This index is an observation of agent inventory, not VM intent.
-        // Retained OCI owners still belong to their agent after cold stop.
+        // Index is observed inventory, not intent.
         self.invalidate_pending_resources();
     }
 

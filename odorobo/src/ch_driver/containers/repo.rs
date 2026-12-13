@@ -1,15 +1,4 @@
-//! Node-local composefs repository backing every OCI rootfs.
-//!
-//! An image is imported once: `composefs-oci` unpacks its layers into
-//! content-addressed fs-verity objects under [`REPOSITORY_PATH`] and links the
-//! image config to a single EROFS metadata object. Every VM then mounts that
-//! object through the kernel overlay with its own upper directory, so nothing
-//! is copied per VM and layers shared by several images exist once.
-//!
-//! Security notes: the mount is digest-pinned, so the kernel verifies the
-//! image object against its fs-verity id at mount time. The repository is only
-//! as trustworthy as its filesystem, which must support fs-verity (ext4,
-//! btrfs, erofs); a repository without verity metadata mounts unverified.
+//! Node-local composefs repository for OCI images.
 
 use std::collections::BTreeSet;
 use std::os::fd::{AsFd, OwnedFd};
@@ -36,17 +25,14 @@ use tracing::info;
 use super::limits::policy;
 use super::oci::{docker_digest_ref, normalize_image_ref, preflight_compressed_size};
 
-/// Node-local store of fs-verity objects shared by every OCI image.
 pub(super) const REPOSITORY_PATH: &str = "/var/lib/odorobo/composefs";
 
 static REPOSITORY: OnceLock<std::result::Result<Arc<Repository<Sha256HashValue>>, String>> =
     OnceLock::new();
 
-/// Serializes repository mutations against garbage collection. An import holds
-/// the guard from its first write until the imported image is mounted.
+/// Serializes imports vs GC; held from import to first mount.
 static REPOSITORY_WRITES: LazyLock<Arc<Mutex<()>>> = LazyLock::new(|| Arc::new(Mutex::new(())));
 
-/// Shared repository handle; the first call creates the store when absent.
 pub(super) fn repository() -> Result<Arc<Repository<Sha256HashValue>>> {
     match REPOSITORY.get_or_init(|| {
         open_repository()
@@ -77,23 +63,15 @@ fn open_repository() -> Result<Repository<Sha256HashValue>> {
     .map_err(|error| eyre!("initializing {REPOSITORY_PATH}: {error:#}"))
 }
 
-/// An OCI image imported into the repository, ready to mount for any VM.
 #[derive(Debug)]
 pub(super) struct ImportedImage {
-    /// OCI manifest digest identifying the immutable base.
     manifest_digest: String,
-    /// fs-verity object id of the image's EROFS metadata object.
     image: Sha256HashValue,
-    /// Raw OCI image config document, delivered to the guest init.
     config: Vec<u8>,
-    /// Blocks repository garbage collection until this image is mounted, so a
-    /// freshly imported image is never collected before its first mount.
     write_guard: OwnedMutexGuard<()>,
 }
 
 impl ImportedImage {
-    /// Consume the import result into its manifest digest, image object, raw
-    /// config document, and repository write guard.
     pub(super) fn into_parts(self) -> (String, Sha256HashValue, Vec<u8>, OwnedMutexGuard<()>) {
         (
             self.manifest_digest,
@@ -104,15 +82,12 @@ impl ImportedImage {
     }
 }
 
-/// Import `image_ref` if it is not stored yet, and return its mountable form.
-/// `pinned_manifest` fetches that digest instead of resolving the tag again.
 pub(super) async fn import_image(
     image_ref: &str,
     pinned_manifest: Option<&str>,
     max_compressed_bytes: u64,
 ) -> Result<ImportedImage> {
-    // The importer future is not `Send` (the layer service holds a boxed reply
-    // stream), so it runs on its own runtime on a blocking thread.
+    // Importer isn't Send; run it on a blocking thread.
     let image_ref = image_ref.to_owned();
     let pinned_manifest = pinned_manifest.map(str::to_owned);
     tokio::task::spawn_blocking(move || {
@@ -155,10 +130,7 @@ async fn import_image_inner(
     };
     let preflight = preflight_compressed_size(&fetch_ref, &fetch_ref, max_compressed_bytes).await?;
     let repository = repository()?;
-    // Wait out a running GC; the guard travels with the result to first mount.
     let write_guard = Arc::clone(&REPOSITORY_WRITES).lock_owned().await;
-    // Pulling the digest-pinned reference from the preflight imports exactly
-    // the manifest whose platform and compressed size were just accepted.
     let imported = pull(
         &repository,
         &preflight.copy_ref,
@@ -210,10 +182,6 @@ async fn import_image_inner(
     })
 }
 
-/// Mount the composed root for a VM at `mountpoint` with one overlayfs mount:
-/// the image's EROFS metadata object and `config_dir` are the lower layers and
-/// the repository's object store supplies file data. `overlay_upper` adds the
-/// per-VM writable directories, and `read_write` only matters with them.
 pub(super) fn mount_image(
     image: &Sha256HashValue,
     mountpoint: &Path,
@@ -244,8 +212,7 @@ pub(super) fn mount_image(
     if enable_verity {
         set_overlay_option(&overlayfs, "verity", "require")?;
     }
-    // The config directory is the first lower, so the kernel prefers it over
-    // the image for paths that exist in both.
+    // Config dir is first lower: wins over image paths.
     set_overlay_fd(&overlayfs, "lowerdir+", &open_overlay_dir(config_dir)?)?;
     set_overlay_fd(&overlayfs, "lowerdir+", &erofs)?;
     set_overlay_fd(&overlayfs, "datadir+", objects)?;
@@ -297,8 +264,7 @@ fn open_overlay_dir(path: &Path) -> Result<OwnedFd> {
         .wrap_err_with(|| format!("opening overlay directory {}", path.display()))
 }
 
-/// Repository stream name of an OCI manifest digest. Rooting it keeps the whole
-/// image reachable: config, layers, EROFS metadata object, and file payloads.
+/// Root stream keeps config, layers and metadata GC-reachable.
 fn manifest_stream_name(manifest_digest: &str) -> Result<String> {
     let digest: OciDigest = manifest_digest
         .parse()
@@ -306,8 +272,6 @@ fn manifest_stream_name(manifest_digest: &str) -> Result<String> {
     Ok(manifest_identifier(&digest))
 }
 
-/// Reclaim every repository object not reachable from `roots`, from a stored
-/// reference, or from a live mount. Blocking: run it off the async runtime.
 fn gc_repository(
     repository: &Repository<Sha256HashValue>,
     roots: &[String],
@@ -332,14 +296,7 @@ fn gc_repository(
     Ok(result)
 }
 
-/// Reclaim repository space while protecting every image the node may still
-/// use.
-///
-/// `gather_vm_digests` runs after the write guard is taken, so every imported
-/// image either has its digest in the gathered set or still holds its own
-/// guard until mount. Persistent upper state pins its base digest
-/// independently of any VM actor. Everything else — unused images, streams,
-/// and content-addressed objects — is removed.
+/// GC under write guard; digests gathered after taking it.
 pub async fn collect_repository_garbage<Gather, Gathered>(
     gather_vm_digests: Gather,
     dry_run: bool,
@@ -349,7 +306,6 @@ where
     Gathered: std::future::Future<Output = Result<Vec<String>>> + Send,
 {
     let repository = repository()?;
-    // Waits out running imports; finished imports hold the guard to their mount.
     let _writer = Arc::clone(&REPOSITORY_WRITES).lock_owned().await;
     let mut roots = BTreeSet::new();
     for digest in gather_vm_digests().await? {
@@ -399,8 +355,6 @@ mod tests {
         format!("sha256:{}", String::from(fill).repeat(64))
     }
 
-    /// Writes a `oci-manifest-*` splitstream holding `payload` and returns the
-    /// payload object id.
     fn write_manifest_stream(
         repository: &Arc<Repository<Sha256HashValue>>,
         manifest_digest: &str,

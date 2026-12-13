@@ -1,20 +1,8 @@
 #!/usr/bin/env bash
 # Build a tiny Linux kernel for odorobo OCI microVMs (issue #112).
 #
-# Boot path: Cloud Hypervisor direct kernel boot (PVH) of the vmlinux ELF,
-# no firmware, no GRUB. A tiny gzipped initramfs supplies PID 1, which mounts
-# the root filesystem from a virtiofs share provided by virtiofsd (tag
-# "rootfs"), so the virtio/virtiofs and overlayfs drivers MUST be built-in
-# (=y), not modules.
-#
-# Config is x86_64_defconfig (the issue's buildconfig) plus:
-#   * CONFIG_PVH — paravirt boot entry for CH direct boot
-#   * virtio: PCI, NET, BLK, CONSOLE, BALLOON (+ VSOCKETS for odorobo vsock)
-#   * OVERLAY_FS, FUSE_FS, VIRTIO_FS — OCI rootfs via virtiofs
-#   * "small + fast boot" trims: no modules, no debug info/BTF, and the big
-#     unused subsystems (sound/DRM/USB/HID/wifi/vendor ethernet/staging) off.
-#     A trimmed build is ~1/4 the size of a stock defconfig vmlinux and
-#     boots in well under a second under KVM.
+# Direct kernel boot (PVH) + tiny initramfs; virtio/virtiofs/overlayfs must be
+# built-in (=y), not modules, or PID 1 can't mount the root.
 #
 # Usage: scripts/build-microvm-kernel.sh [OUTPUT_DIR]
 #   KERNEL_VERSION=6.12.30 overrides the version (default: latest longterm).

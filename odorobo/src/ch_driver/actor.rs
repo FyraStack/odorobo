@@ -166,12 +166,10 @@ impl Console {
         }
     }
 
-    /// Whether a console spool is attached to a VM socket.
     pub async fn is_attached(&self) -> bool {
         self.writer.lock().await.is_some()
     }
 
-    /// Return the currently retained output, oldest bytes first.
     pub async fn history(&self) -> Vec<u8> {
         let mut history = Vec::new();
         {
@@ -281,10 +279,6 @@ mod tests {
         assert!(format!("{failure:?}").contains("identity"));
     }
 
-    /// Full OCI rootfs boot through the actor: OCI root -> composefs image ->
-    /// supervised virtiofsd -> CH direct kernel -> virtiofs root.
-    /// Requires nested KVM, the host tools, and Zig for a static init stub, so
-    /// it is ignored by default: `cargo test -p odorobo --bin odorobo oci_rootfs_vm_boots -- --ignored --nocapture`
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "boots a real VM; needs /dev/kvm, cloud-hypervisor, virtiofsd, skopeo, composefs host support, and zig"]
     #[expect(
@@ -352,7 +346,6 @@ mod tests {
                 placement: Placement::default(),
                 boot: Boot {
                     start: true,
-                    // The fixture image's OCI config sets Entrypoint to /bin/sh.
                     ..Default::default()
                 },
                 cloud_init: None,
@@ -368,13 +361,11 @@ mod tests {
             observed: None,
         };
 
-        // prepare() gives access to the ActorRef before the actor runs.
         let prepared = VMActor::prepare();
         let actor_ref = prepared.actor_ref().clone();
         let handle = prepared.spawn((vmid, Some(manifest)));
         actor_ref.ask(super::StartVM).await.unwrap();
 
-        // Require userspace execution, not merely a kernel driver log.
         let deadline = std::time::Instant::now()
             .checked_add(Duration::from_secs(120))
             .expect("deadline in range");
@@ -395,8 +386,6 @@ mod tests {
                 }
             };
             last_console.clone_from(&console.history);
-            // The fixture init prints its marker to stdout, which the split
-            // console layout carries on the workload stream, not the serial one.
             let logs = match actor_ref.ask(GetWorkloadLogs { vmid }).await {
                 Ok(reply) => reply,
                 Err(err) => panic!(
@@ -415,8 +404,6 @@ mod tests {
                 );
                 break;
             }
-            // A startup failure means the fixture init will never run; report
-            // the console now instead of waiting out the boot deadline.
             if let Ok(Some(reason)) = actor_ref.ask(super::StartFailure).await {
                 stopped = Some(reason);
                 break;
@@ -433,12 +420,8 @@ mod tests {
             String::from_utf8_lossy(&last_logs)
         );
 
-        // Cold stop must detach mounts but keep the lifecycle owner and upper
-        // reachable. Deletion must not need the image or a new hypervisor.
         let persistent = PathBuf::from("/var/lib/odorobo/persistent-rootfs").join(vmid.to_string());
         std::fs::write(persistent.join("rootfs.upper/marker"), b"retained").unwrap();
-        // Force a post-VMM-stop cleanup failure. A restart must not succeed
-        // through a stale 'started' flag while the old root is still busy.
         let busy_mount = containers::rootfs_mount_path_for(&vmid.to_string());
         let mut busy = tokio::process::Command::new("sleep")
             .arg("100")
@@ -472,7 +455,6 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
         assert!(restarted, "restart must finish image preparation and boot");
-        // Deliver a predecessor's queued exit only after replacement startup.
         actor_ref
             .ask(super::HypervisorExited { generation: 1 })
             .await
@@ -530,7 +512,6 @@ mod tests {
             !persistent.exists(),
             "DeleteVM must remove stopped persistent state"
         );
-        // The actor handle resolves once on_stop teardown has finished.
         let (_, reason) = handle
             .await
             .expect("actor task")
@@ -553,9 +534,6 @@ mod tests {
         std::fs::remove_dir_all(fixture_dir).unwrap();
     }
 
-    /// Synopsis of a fixture image whose init probes writes: it prints
-    /// `odorobo-write-probe root=<ok|fail> tmp=<ok|fail>` and then parks, so a
-    /// boot test can tell where writes landed.
     fn write_probe_fixture(
         vmid: ulid::Ulid,
         mode: crate::manifest::RootfsMode,
@@ -626,9 +604,6 @@ mod tests {
         (fixture_dir, manifest)
     }
 
-    /// Full ephemeral OCI boot through the actor: the host serves the composefs
-    /// image read-only and the guest init builds the root overlay from its own
-    /// tmpfs, so the fixture init's write to `/` must succeed there.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "boots a real VM; needs /dev/kvm, cloud-hypervisor, virtiofsd, skopeo, composefs host support, and zig"]
     async fn oci_ephemeral_vm_writes_into_its_guest_tmpfs() {
@@ -678,7 +653,6 @@ mod tests {
                 probe_seen = true;
                 break;
             }
-            // A startup failure means the fixture init will never run.
             if let Ok(Some(reason)) = actor_ref.ask(super::StartFailure).await {
                 panic!(
                     "VM never started: {reason}; console:\n{}\nworkload logs:\n{}",
@@ -700,7 +674,6 @@ mod tests {
             "an ephemeral root must accept writes through its tmpfs overlay: {probe}"
         );
 
-        // The host side stays read-only: writes only ever land in the guest.
         let mount = containers::rootfs_mount_path_for(&vmid.to_string());
         assert!(
             std::fs::write(mount.join("host-write"), b"x").is_err(),
@@ -721,9 +694,6 @@ mod tests {
         std::fs::remove_dir_all(fixture_dir).unwrap();
     }
 
-    /// Full read-only OCI boot through the actor: the guest switches into the
-    /// served root with `pivot_root`, parking the old tree on its /tmp scratch
-    /// mount, so the root write must fail while the scratch write succeeds.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "boots a real VM; needs /dev/kvm, cloud-hypervisor, virtiofsd, skopeo, composefs host support, and zig"]
     async fn oci_readonly_vm_keeps_writes_out_of_the_image() {
@@ -805,33 +775,21 @@ pub struct VMActor {
     /// path to the Cloud Hypervisor socket, in /run/odorobo/vms/<VMID>/ch.sock
     pub vm_instance: VMInstance,
     pub migration_state: Option<MigrationState>,
-    /// Kernel and init output from the serial console.
     pub console: Console,
-    /// Workload stdin/stdout/stderr from the virtio console.
     pub workload_console: Console,
-    /// Supervised virtiofsd child (extra process supervised by this actor)
-    /// when the VM boots an OCI rootfs over virtiofs (issue #112).
     pub virtiofs: Option<VirtioFsSupervisor>,
-    /// This VM's digest-pinned composefs mount of its OCI rootfs.
     pub rootfs_mount: Option<PreparedRootfs>,
     /// Desired provider-neutral intent retained for VM info and migration.
     /// The translated Cloud Hypervisor config lives only in `VMInstance`.
     pub manifest: Option<VmManifest>,
-    /// Manifest digest of the OCI image this VM's rootfs was last prepared
-    /// from. Repository GC keeps that image alive until the actor is deleted.
+    /// GC pin: this digest lives while the actor does.
     rootfs_digest: Option<String>,
-    /// OCI lifecycle owners survive failed startup and cold stop, so cleanup
-    /// remains reachable without pulling or booting the image again.
     startup_error: Option<String>,
-    /// A startup failure from `on_start` not yet returned to a `StartVM`
-    /// caller. The first `StartVM` after spawn reports it instead of
-    /// immediately re-running the whole (possibly minutes-long) start.
+    /// First StartVM reports it; don't silently retry startup.
     unreported_start_failure: Option<String>,
     started: bool,
-    /// Attempt number of an OCI image preparation still running off the mailbox.
     starting: Option<u64>,
     start_attempts: u64,
-    /// Distinguishes queued exit notifications from previous VMM instances.
     generation: u64,
 }
 
@@ -849,8 +807,6 @@ impl Message<CrashHypervisor> for VMActor {
 #[cfg(test)]
 struct StartFailure;
 
-/// A startup failure means the VM will never reach the guest init; waiting
-/// for the boot deadline after one would hide the console evidence.
 #[cfg(test)]
 impl Message<StartFailure> for VMActor {
     type Reply = Option<String>;
@@ -917,8 +873,6 @@ impl Message<HypervisorExited> for VMActor {
 #[derive(Serialize, Deserialize)]
 pub struct StartVM;
 
-/// Manifest digest of the OCI image this VM's rootfs was last prepared from,
-/// if any. Repository GC pins that image as long as this actor exists.
 #[derive(Serialize, Deserialize, Debug)]
 pub struct GetRootfsDigest;
 
@@ -939,8 +893,6 @@ impl Message<GetRootfsDigest> for VMActor {
 impl Message<StartVM> for VMActor {
     type Reply = Result<(), String>;
 
-    /// For OCI rootfs VMs this only starts image preparation; progress and
-    /// failures are reported through `GetVMInfo`'s observed state.
     async fn handle(&mut self, _msg: StartVM, ctx: &mut Context<Self, Self::Reply>) -> Self::Reply {
         if self.started || self.starting.is_some() {
             return Ok(());
@@ -1021,8 +973,7 @@ impl Message<ImageReady> for VMActor {
     }
 }
 
-/// One dependency-ordered cleanup path for startup rollback, stop and delete.
-/// Keep the prepared state on failure so the same operation can be retried.
+/// Keep prepared state on failure so teardown can be retried.
 async fn teardown_rootfs(
     virtiofs: &mut Option<VirtioFsSupervisor>,
     rootfs: &mut Option<PreparedRootfs>,
@@ -1038,10 +989,6 @@ async fn teardown_rootfs(
     Ok(())
 }
 
-/// Asks the network actor to publish this VM's ports.
-///
-/// The actor resolves the guest address from the DHCP lease, so this only
-/// queues the mapping; the rule appears once the guest has a lease.
 async fn publish_ports(vmid: ulid::Ulid, manifest: &VmManifest) {
     if manifest.desired.rootfs.is_none() {
         return;
@@ -1074,7 +1021,6 @@ async fn publish_ports(vmid: ulid::Ulid, manifest: &VmManifest) {
     }
 }
 
-/// Resolved NIC attachment plan for one manifest NIC.
 struct NicPlan {
     network_id: String,
     tap_name: String,
@@ -1086,10 +1032,6 @@ struct NicPlan {
     uplink: bool,
 }
 
-/// Resolves manifest NICs against the agent's network objects.
-///
-/// Fails the start for unknown networks, routed NICs without an address, and
-/// bridged NICs that carry one.
 async fn resolve_nics(vmid: ulid::Ulid, manifest: Option<&VmManifest>) -> Result<Vec<NicPlan>> {
     let Some(manifest) = manifest else {
         return Ok(Vec::new());
@@ -1186,7 +1128,6 @@ async fn resolve_nics(vmid: ulid::Ulid, manifest: Option<&VmManifest>) -> Result
     Ok(plans)
 }
 
-/// Guest-side NIC configuration for the config document.
 fn guest_nic_options(plans: &[NicPlan]) -> Vec<crate::ch_driver::containers::GuestNicOptions> {
     let mut options = Vec::new();
     for plan in plans {
@@ -1206,17 +1147,12 @@ fn guest_nic_options(plans: &[NicPlan]) -> Vec<crate::ch_driver::containers::Gue
     options
 }
 
-/// Netmask of a prefix length, for the `ip=` token of a disk VM.
 fn netmask(prefix_len: u8) -> Ipv4Addr {
     let shift = 32_u32.saturating_sub(u32::from(prefix_len));
     Ipv4Addr::from(u32::MAX.checked_shl(shift).unwrap_or(0))
 }
 
-/// Sets the guest's static network on the kernel command line.
-///
-/// An OCI VM's init applies the config document itself, so its cmdline only
-/// keeps `ip=dhcp` for NICs without a static address; a disk VM has no init and
-/// gets the addresses as `ip=` tokens.
+/// OCI guests self-configure NICs; disk VMs need ip= tokens.
 fn apply_nic_cmdline(config: &mut VmConfig, plans: &[NicPlan], guest_configures_nics: bool) {
     if config.payload.kernel.is_none() {
         return;
@@ -1253,7 +1189,6 @@ fn apply_nic_cmdline(config: &mut VmConfig, plans: &[NicPlan], guest_configures_
     config.payload.cmdline = Some(tokens.join(" "));
 }
 
-/// Configures the TAP devices Cloud Hypervisor created during boot.
 async fn attach_nics(vmid: ulid::Ulid, plans: &[NicPlan]) -> Result<()> {
     if plans.is_empty() {
         return Ok(());
@@ -1286,7 +1221,6 @@ impl VMActor {
             .is_some_and(|manifest| manifest.desired.rootfs.is_some())
     }
 
-    /// Stop the VMM and release its rootfs; the error message is stored for `GetVMInfo`.
     async fn rollback_start(&mut self, err: &stable_eyre::Report) -> String {
         let cleanup = async {
             self.vm_instance.stop().await?;
@@ -1299,8 +1233,6 @@ impl VMActor {
         message
     }
 
-    /// Prepare the rootfs mount and start the supervised virtiofsd child
-    /// before Cloud Hypervisor creates the VM; a failure rolls back all of it.
     async fn start_rootfs(
         &mut self,
         vmid: ulid::Ulid,
@@ -1311,8 +1243,7 @@ impl VMActor {
         let virtiofs = &mut self.virtiofs;
         let rootfs_mount = &mut self.rootfs_mount;
         let runtime_dir = VMInstance::runtime_dir_for(&vmid.to_string());
-        // Resolve everything that can fail cheaply BEFORE mounting, so
-        // early errors cannot leak a mounted rootfs.
+        // Resolve first so early errors can't leak a mounted rootfs.
         let program = crate::ch_driver::containers::virtiofsd_path().ok_or_else(|| {
             eyre!("virtiofsd not found (looked in PATH and /usr/libexec) — `dnf install virtiofsd`")
         })?;
@@ -1329,8 +1260,6 @@ impl VMActor {
         .await?;
         // Release the GC guard once the mount can hold the image itself.
         drop(image);
-        // An ephemeral root's writable layer is a guest-side tmpfs, so its
-        // share is served read-only; a persistent root keeps a host upper.
         let rootfs_spec = VirtiofsdSpec {
             program,
             socket: crate::ch_driver::containers::socket_path_for(&vmid.to_string()),
@@ -1355,14 +1284,12 @@ impl VMActor {
         Ok(())
     }
 
-    /// `image` must be set for rootfs VMs; `prepare_image` builds it off the mailbox.
     async fn start(
         &mut self,
         actor_ref: ActorRef<Self>,
         image: Option<crate::ch_driver::containers::PreparedImage>,
     ) -> Result<()> {
-        // Clean any previous failed acquisition before trying again. Keep its
-        // ownership inventory if teardown fails; never overwrite live mounts.
+        // Clean any previous failed acquisition before trying again.
         self.vm_instance.stop().await?;
         teardown_rootfs(&mut self.virtiofs, &mut self.rootfs_mount).await?;
         self.vm_instance.purge_instance_data()?;
@@ -1374,8 +1301,6 @@ impl VMActor {
             .as_ref()
             .is_some_and(|manifest| manifest.desired.boot.start);
         let mut vm_config_for_ch = vm_config.as_ref().map(to_vm_config).transpose()?;
-        // Resolve NICs against the agent's network objects before anything is
-        // created so unknown networks fail the start before any teardown work.
         let nic_plan = resolve_nics(vmid, vm_config.as_ref()).await?;
         let guest_configures_nics = vm_config
             .as_ref()
@@ -1384,9 +1309,7 @@ impl VMActor {
             apply_nic_cmdline(config, &nic_plan, guest_configures_nics);
         }
 
-        // OCI rootfs (issue #112): the composefs mount and the supervised
-        // virtiofsd processes must exist BEFORE Cloud Hypervisor creates the
-        // VM; the fs devices connect at create time.
+        // Mount + virtiofsd must exist before CH creates the VM.
         if let Some(manifest) = &vm_config
             && let Some(rootfs) = &manifest.desired.rootfs
         {
@@ -1401,18 +1324,12 @@ impl VMActor {
             .generation
             .checked_add(1)
             .ok_or_else(|| eyre!("hypervisor generation overflow"))?;
-        // An OCI rootfs boots our own kernel and initramfs, so the workload's
-        // stdio can ride the virtio console while kernel and init logs stay on
-        // the serial console; a disk VM boots its own kernel and keeps only the
-        // serial console its cmdline expects.
         let split_console = vm_config
             .as_ref()
             .is_some_and(|manifest| manifest.desired.rootfs.is_some());
         let transformer = split_console
             .then(|| TransformChain::with_console(ConsoleTransform::split_workload_console()));
-        // Create without booting: the console spool must be attached before any
-        // guest output, because a virtio console is drained into the socket and
-        // drops whatever the guest writes before a client connects.
+        // Attach spool before guest output, or early output is dropped.
         VMInstance::spawn_into(
             &mut self.vm_instance,
             &vmid.to_string(),
@@ -1452,8 +1369,7 @@ impl VMActor {
 
         if boot && let Some(manifest) = &vm_config {
             self.vm_instance.boot().await?;
-            // Cloud Hypervisor creates the TAPs while booting; configure them
-            // before the guest's virtio-net driver can transmit.
+            // Configure TAPs before the guest can transmit.
             attach_nics(vmid, &nic_plan).await?;
             publish_ports(vmid, manifest).await;
         }
@@ -1592,8 +1508,6 @@ impl Message<SendConsoleInput> for VMActor {
         _ctx: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
         let written = msg.input.len();
-        // The workload owns the virtio console's stdin; only fall back to the
-        // serial console when no workload console is attached.
         let target = if self.workload_console.is_attached().await {
             &self.workload_console
         } else {
@@ -1676,10 +1590,7 @@ impl Message<MigrateVMReceive> for VMActor {
             };
         }
 
-        // OCI rootfs VMs are not migratable: the virtiofs device is
-        // vhost-user, whose device state cannot be serialized by CH's
-        // migration stream (issue #112). Reschedule cold instead — the
-        // destination can mount the same digest-pinned rootfs exactly.
+        // vhost-user state can't migrate; cold-reschedule instead.
         if msg.config.desired.rootfs.is_some() {
             return MigrateVMReceiveReply {
                 listening_address: String::new(),
@@ -1724,8 +1635,6 @@ impl Message<MigrateVMReceive> for VMActor {
         let console = self.console.clone();
         let console_socket_path = self.vm_instance.console_socket_path();
         tokio::spawn(async move {
-            // Bound the wait: a socket that never appears must not keep a
-            // task (and Console clone) alive forever.
             for attempt in 1..=120 {
                 match console.attach_socket(console_socket_path.clone()).await {
                     Ok(()) => return,
@@ -1861,8 +1770,7 @@ impl Message<ShutdownVM> for VMActor {
             .purge_instance_data()
             .map_err(|err| format!("{err:#}"))?;
         self.started = false;
-        // Keep OCI ownership and identity reachable for restart/delete. This
-        // is process-local lifecycle state, not durable scheduler inventory.
+        // Retain owner so restart/delete stay reachable.
         if self
             .manifest
             .as_ref()

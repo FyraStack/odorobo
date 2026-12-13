@@ -63,24 +63,16 @@ const GUEST_NAT_PRIORITY: i32 = 100;
 const UPLINK_GUARD_PRIORITY: i32 = 0;
 const VXLAN_PORT: u16 = 4789;
 const NODE_ID_LENGTH: usize = 32;
-/// Tenant routing tables sit above the 24-bit VNI range.
 const VRF_TABLE_BASE: u32 = 0x0100_0000;
-/// Routing table of the node-local VRF from `network_mode`, one per node.
 const NODE_VRF_TABLE: u32 = 0x0200_0000;
-/// VRF that holds the public uplink and every guest attached to it.
 const UPLINK_VRF: &str = "vrfpublic";
-/// Routing table of the uplink VRF, above the node-local one.
 const UPLINK_TABLE: u32 = 0x0200_0001;
-/// MTU of the uplink when the config does not set one.
 const UPLINK_MTU: u16 = 1500;
-/// Metric of a VRF's unreachable default, high enough for any learned default to win.
 const VRF_UNREACHABLE_METRIC: u32 = 4_278_198_272;
-/// How often the agent re-applies its FRR configuration, which FRR loses when it restarts.
 const FABRIC_RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
 const LEASE_TIMEOUT: Duration = Duration::from_secs(15);
 const LEASE_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
-/// Identifier of the network built from the `config.json` network settings.
 pub const LEGACY_NETWORK_ID: &str = "default";
 
 pub struct DhcpActor {
@@ -155,7 +147,6 @@ impl Actor for DhcpActor {
     }
 }
 
-/// A NIC attached to a realized network.
 struct Member {
     vmid: Ulid,
     tap_name: String,
@@ -163,7 +154,6 @@ struct Member {
     address: Option<Ipv4Addr>,
 }
 
-/// The bridge and VXLAN devices that carry a routed network across the EVPN fabric.
 struct L3Vni {
     bridge: String,
     vxlan: String,
@@ -172,7 +162,6 @@ struct L3Vni {
 struct RoutedState {
     vrf: String,
     vrf_index: u32,
-    /// L3 VNI from the manager; `None` for node-local networks.
     vni: Option<u32>,
     table_id: u32,
     gateway: Ipv4Addr,
@@ -181,7 +170,6 @@ struct RoutedState {
     members: Vec<Member>,
 }
 
-/// The VRF-side parameters a routed NIC needs, shared by networks and the uplink.
 #[derive(Clone, Copy)]
 struct RoutedTarget<'a> {
     vrf: &'a str,
@@ -189,9 +177,7 @@ struct RoutedTarget<'a> {
     table_id: u32,
     gateway: Ipv4Addr,
     mtu: u16,
-    /// Answers the guest's gateway ARP from the tap instead of holding the address.
-    /// An uplink has no address of its own, so the local route would source ARP
-    /// for the upstream gateway from the tap's address and the router ignores it.
+    /// Gateway ARP answered on the TAP: the uplink has no address of its own.
     proxy_gateway: bool,
 }
 
@@ -208,7 +194,6 @@ impl<'a> From<&'a RoutedState> for RoutedTarget<'a> {
     }
 }
 
-/// The public uplink from `config.json` and the guests attached to it.
 struct UplinkState {
     interface: String,
     vrf: String,
@@ -221,7 +206,6 @@ struct UplinkState {
 }
 
 impl UplinkState {
-    /// TAPs and addresses of the guests on this node's uplink.
     fn isolation_sets(&self) -> (Vec<String>, Vec<Ipv4Addr>) {
         let mut taps = Vec::with_capacity(self.members.len());
         let mut addresses = Vec::with_capacity(self.members.len());
@@ -275,7 +259,6 @@ impl NetworkEntry {
     }
 }
 
-/// Builds the node-local `default` network when the config defines one.
 fn legacy_network(config: &NetworkConfig) -> Option<Network> {
     let mode = config.network_mode.as_ref()?;
     let network = match mode {
@@ -335,7 +318,6 @@ fn legacy_network(config: &NetworkConfig) -> Option<Network> {
     Some(network)
 }
 
-/// VRF device name for a node-local network.
 fn node_vrf_name(network_id: &str) -> Result<String, Report> {
     let name = format!("vrf{network_id}");
     if name.len() > MAX_IFNAME_LEN {
@@ -346,12 +328,10 @@ fn node_vrf_name(network_id: &str) -> Result<String, Report> {
     Ok(name)
 }
 
-/// Egress device names for a node-local network: `(veth in the VRF, nat in the main domain)`.
 fn node_vrf_egress_names(network_id: &str) -> (String, String) {
     (format!("veth{network_id}"), format!("nat{network_id}"))
 }
 
-/// Addresses of the egress link (`/31`, RFC 3021): `(nat side, veth side)`.
 const fn node_vrf_egress_addresses() -> (Ipv4Addr, Ipv4Addr) {
     (
         Ipv4Addr::new(169, 254, 255, 0),
@@ -359,12 +339,10 @@ const fn node_vrf_egress_addresses() -> (Ipv4Addr, Ipv4Addr) {
     )
 }
 
-/// nft comment identifying a node-local network's masquerade rule.
 fn node_vrf_nat_comment(network_id: &str) -> String {
     format!("odorobo node-vrf NAT {network_id}")
 }
 
-/// The NAT device sees traffic the main table has no route back for.
 fn write_egress_sysctls(nat_name: &str) -> Result<(), Report> {
     write_sysctl(&format!("net/ipv4/conf/{nat_name}/rp_filter"), "0")
 }
@@ -391,18 +369,13 @@ fn write_sysctl(key: &str, value: &str) -> Result<(), Report> {
     std::fs::write(&path, value).wrap_err_with(|| format!("failed to write {value} to {path}"))
 }
 
-/// Host-wide settings the routed model depends on.
 fn enable_host_forwarding() -> Result<(), Report> {
     write_sysctl("net/ipv4/ip_forward", "1")?;
     write_sysctl("net/ipv4/conf/all/rp_filter", "0")?;
     Ok(())
 }
 
-/// Per-TAP settings that make the anycast gateway work on every network.
-///
-/// Proxy ARP answers the peer ARPs the guest sends because its kernel cannot
-/// express `/32` on `ip=` (`255.255.255.255` is `INADDR_NONE`: the kernel treats
-/// it as unset and guesses a classful mask).
+/// Proxy ARP: guests can't express /32 (INADDR_NONE) via ip=.
 fn write_tap_sysctls(tap_name: &str) -> Result<(), Report> {
     for (suffix, value) in [
         ("forwarding", "1"),
@@ -432,8 +405,6 @@ async fn lookup_link(handle: &Handle, link_name: &str) -> Result<Option<LinkMess
     }
 }
 
-/// Returns the index of link `name`, creating it from `link` when it is missing.
-/// The one local IPv4 address inside `underlay`, which becomes this node's VTEP.
 async fn underlay_address(handle: &Handle, underlay: Ipv4Net) -> Result<Ipv4Addr, Report> {
     let mut messages = handle.address().get().execute();
     let mut found = Vec::new();
@@ -503,7 +474,6 @@ async fn ensure_link(handle: &Handle, name: &str, link: LinkMessage) -> Result<u
     Ok(created.header.index)
 }
 
-/// Without these, a lookup that misses the VRF table falls through to the main table.
 fn unreachable_defaults(table_id: u32) -> [RouteMessage; 2] {
     [
         RouteMessageBuilder::<Ipv4Addr>::new()
@@ -534,13 +504,11 @@ async fn ensure_unreachable_default(handle: &Handle, table_id: u32) -> Result<()
     Ok(())
 }
 
-/// Router MAC of this node's L3 VNI bridges: locally administered and derived from the VTEP.
 fn router_mac(vtep: Ipv4Addr) -> Vec<u8> {
     let [a, b, c, d] = vtep.octets();
     vec![0x02, 0x00, a, b, c, d]
 }
 
-/// Creates or reconciles `vrfbr<vni>` in the VRF with `vrfvx<vni>` as its only port.
 async fn ensure_l3vni(
     handle: &Handle,
     vni: u32,
@@ -669,7 +637,6 @@ async fn ensure_address(
     }
 }
 
-/// Target address used when publishing ports for a VM.
 enum PublishTarget {
     Static(Ipv4Addr),
     Lease(PathBuf),
@@ -687,15 +654,12 @@ pub struct NetworkAgentActor {
     port_tasks: HashMap<Ulid, tokio::task::JoinHandle<()>>,
     netlink_thread: tokio::task::JoinHandle<()>,
     netlink_handle: Handle,
-    /// Set when the node is part of an EVPN fabric.
     fabric: Option<Fabric>,
     fabric_reconciler: Option<tokio::task::JoinHandle<()>>,
     mesh: MeshPeers,
-    /// Public addressing for guests, realized outside the network map.
     uplink: Option<UplinkState>,
 }
 
-/// Re-applies this node's FRR configuration.
 struct ReconcileFabric {
     peers: PeerUpdate,
 }
@@ -850,8 +814,7 @@ impl NetworkAgentActor {
             if existing.network.vni() == network.vni() && !existing.needs_rebuild {
                 return Ok(());
             }
-            // The manager reassigns VNIs per process lifetime; migrate the
-            // realization to the new VRF and re-attach the members.
+            // VNI reassigned per manager lifetime; re-realize members.
             self.reassign_vni(&network).await?;
             return Ok(());
         }
@@ -889,7 +852,6 @@ impl NetworkAgentActor {
         Ok(())
     }
 
-    /// Re-realizes a routed network after its desired state changed.
     async fn reassign_vni(&mut self, network: &Network) -> Result<(), Report> {
         let Some(entry) = self.networks.remove(&network.id) else {
             return Err(eyre!("network {:?} is not realized", network.id));
@@ -936,7 +898,6 @@ impl NetworkAgentActor {
         Ok(())
     }
 
-    /// Detaches one tap, tolerating a tap that is already gone.
     async fn detach_tap(handle: &Handle, tap_name: &str) -> Result<(), Report> {
         // Down first: the guard only comes off while the tap cannot transmit.
         Self::set_link_down(handle, tap_name).await?;
@@ -956,8 +917,6 @@ impl NetworkAgentActor {
         Ok(())
     }
 
-    /// Fails when a controller has members that are not ours, so deletes cannot
-    /// remove another network's device.
     async fn ensure_controller_unused(
         &self,
         controller: &str,
@@ -991,7 +950,6 @@ impl NetworkAgentActor {
         Ok(())
     }
 
-    /// Fails when an existing VRF device is not the one this network owns.
     async fn ensure_vrf_table(&self, vrf: &str, table_id: u32) -> Result<(), Report> {
         if let Some(link) = lookup_link(&self.netlink_handle, vrf).await?
             && vrf_table_id(&link) != Some(table_id)
@@ -1003,7 +961,6 @@ impl NetworkAgentActor {
         Ok(())
     }
 
-    /// Resolves owned devices by name so retries cannot delete a reused interface index.
     async fn delete_routed(&self, vni: u32) -> Result<(), Report> {
         let vrf = format!("vrf{vni}");
         let table_id = routed_table_id(vni);
@@ -1036,7 +993,6 @@ impl NetworkAgentActor {
         first_error.map_or(Ok(()), Err)
     }
 
-    /// Removes a node-local network: NAT rules, egress pair and VRF.
     async fn delete_node_vrf(&self, network_id: &str) -> Result<(), Report> {
         let vrf = node_vrf_name(network_id)?;
         let (veth, nat) = node_vrf_egress_names(network_id);
@@ -1055,7 +1011,6 @@ impl NetworkAgentActor {
         first_error.map_or(Ok(()), Err)
     }
 
-    /// Deletes links by name, tolerating devices that are already gone.
     async fn delete_links(handle: &Handle, names: &[String]) -> Option<Report> {
         let mut first_error = None;
         for name in names {
@@ -1079,7 +1034,6 @@ impl NetworkAgentActor {
         first_error
     }
 
-    /// Deletes a VRF's unreachable defaults, tolerating absent routes.
     async fn delete_unreachable_defaults(handle: &Handle, table_id: u32) -> Option<Report> {
         let mut first_error = None;
         for route in unreachable_defaults(table_id) {
@@ -1146,7 +1100,6 @@ impl NetworkAgentActor {
         Ok(())
     }
 
-    /// Re-attaches recorded members, skipping taps that no longer exist.
     async fn reattach_members(
         &mut self,
         network_id: &str,
@@ -1177,7 +1130,6 @@ impl NetworkAgentActor {
         Ok(())
     }
 
-    /// Fails when a VRF member is neither one of our devices nor a TAP of this network.
     async fn ensure_taps_owned(
         &self,
         vrf_index: u32,
@@ -1285,11 +1237,6 @@ impl NetworkAgentActor {
         Ok(state)
     }
 
-    /// Moves the public uplink into its own VRF.
-    ///
-    /// The interface stays unnumbered: the kernel answers ARP for the guests out
-    /// of the pool, which is enough while the upstream router keeps the pool as
-    /// a connected route.
     async fn ensure_uplink(&self, config: &UplinkConfig) -> Result<UplinkState, Report> {
         let handle = &self.netlink_handle;
         let mtu = config.mtu.unwrap_or(UPLINK_MTU);
@@ -1320,8 +1267,6 @@ impl NetworkAgentActor {
         Self::ensure_vrf_default_route(handle, uplink.header.index, config.gateway, UPLINK_TABLE)
             .await?;
 
-        // Proxy ARP answers the router for every guest in the pool; the reply
-        // leaves from an interface the main table has no route back for.
         write_sysctl(
             &format!("net/ipv4/conf/{}/proxy_arp", config.interface),
             "1",
@@ -1353,7 +1298,6 @@ impl NetworkAgentActor {
         })
     }
 
-    /// Puts the uplink's gateway on-link inside the uplink table.
     async fn ensure_host_route(
         handle: &Handle,
         interface_index: u32,
@@ -1374,7 +1318,6 @@ impl NetworkAgentActor {
             .wrap_err_with(|| format!("failed to route {gateway} through the uplink"))
     }
 
-    /// Realizes a node-local VRF: one VRF on this node, no VXLAN, nothing announced.
     async fn realize_node_vrf(&self, network: &Network) -> Result<RoutedState, Report> {
         let vrf = node_vrf_name(&network.id)?;
         let table_id = NODE_VRF_TABLE;
@@ -1424,7 +1367,6 @@ impl NetworkAgentActor {
         Ok(state)
     }
 
-    /// Connects a node-local VRF to the host's routing domain and NATs it out.
     async fn ensure_vrf_egress(
         &self,
         network: &Network,
@@ -1471,7 +1413,6 @@ impl NetworkAgentActor {
         Ok(())
     }
 
-    /// Points a node-local VRF's default route at the veth peer in the host domain.
     async fn ensure_vrf_default_route(
         handle: &Handle,
         veth_index: u32,
@@ -1624,7 +1565,6 @@ impl NetworkAgentActor {
         Ok(())
     }
 
-    /// Attaches a NIC to the public uplink, which lives outside the network map.
     async fn attach_uplink(&mut self, msg: &AttachNic) -> Result<(), Report> {
         let Self {
             uplink,
@@ -1772,7 +1712,6 @@ impl NetworkAgentActor {
         Ok(())
     }
 
-    /// Sets the TAP alias, controller and MTU; the caller brings it up last.
     async fn configure_tap(
         handle: &Handle,
         tap_index: u32,
@@ -1789,7 +1728,6 @@ impl NetworkAgentActor {
         handle.link().set(link.build()).execute().await
     }
 
-    /// Brings a TAP down; a TAP that is already gone counts as quiesced.
     async fn set_link_down(handle: &Handle, tap_name: &str) -> Result<(), Report> {
         if let Some(tap) = lookup_link(handle, tap_name).await? {
             handle
@@ -1802,7 +1740,6 @@ impl NetworkAgentActor {
         Ok(())
     }
 
-    /// Brings a configured TAP up; the caller does this only once its guard exists.
     async fn set_link_up(handle: &Handle, tap_name: &str) -> Result<(), Report> {
         let tap = lookup_link(handle, tap_name)
             .await?
@@ -1815,10 +1752,7 @@ impl NetworkAgentActor {
             .wrap_err_with(|| format!("failed to bring tap {tap_name} up"))
     }
 
-    /// Adds the VM's `/32` to the network table.
-    ///
-    /// An identical route from an earlier attempt is accepted so a failed
-    /// attach can be retried; another tap claiming the address is not.
+    /// Identical existing route is fine; another tap's is not.
     async fn add_vm_route(
         handle: &Handle,
         tap_index: u32,
@@ -1843,7 +1777,6 @@ impl NetworkAgentActor {
         }
     }
 
-    /// Accepts an existing `/32` route only when it already points at the tap.
     async fn accept_existing_vm_route(
         handle: &Handle,
         tap_index: u32,
@@ -1886,7 +1819,6 @@ impl NetworkAgentActor {
         ))
     }
 
-    /// Reads a route's table id; large ids live in `RTA_TABLE`, not the header.
     fn route_table_id(route: &RouteMessage) -> u32 {
         route
             .attributes
@@ -2028,12 +1960,7 @@ impl NetworkAgentActor {
             && iface.as_ref() == upstream_iface
     }
 
-    /// Ensures the host-only NAT masquerade rule exists for the configured
-    /// upstream interface.
-    ///
-    /// This is intentionally IPv4-only for now: guest subnet config uses
-    /// `Ipv4Net`, bridge gateways use `Ipv4Addr`, and switching the masquerade
-    /// rule to dual-stack would implicitly opt into IPv6 NAT policy.
+    /// IPv4 only: all guest config is IPv4.
     fn ensure_nat_rules(upstream_iface: &str) -> Result<(), Report> {
         let ruleset = get_current_ruleset().wrap_err("failed to fetch current nftables ruleset")?;
         if Self::nft_postrouting_masquerade_exists(
@@ -2067,7 +1994,6 @@ impl NetworkAgentActor {
         Ok(())
     }
 
-    /// Build NAT masquerade rule for the given upstream interface.
     fn masquerade_rule(upstream_iface: &str) -> NftRule<'static> {
         NftRule {
             family: NfFamily::IP,
@@ -2090,7 +2016,6 @@ impl NetworkAgentActor {
         }
     }
 
-    /// Ensures a node-local VRF's masquerade rule, matched on both devices.
     fn ensure_vrf_nat_rules(
         nat_iface: &str,
         upstream_iface: &str,
@@ -2126,7 +2051,6 @@ impl NetworkAgentActor {
         Ok(())
     }
 
-    /// Removes a node-local VRF's masquerade rules; absent rules are not an error.
     fn remove_nat_rules(comment: &str) -> Result<(), Report> {
         let ruleset = get_current_ruleset().wrap_err("failed to fetch nftables ruleset")?;
         let mut batch = NftBatch::new();
@@ -2145,7 +2069,6 @@ impl NetworkAgentActor {
         Ok(())
     }
 
-    /// Builds the masquerade rule for a node-local VRF's host-side device.
     fn vrf_masquerade_rule(
         nat_iface: &str,
         upstream_iface: &str,
@@ -2179,7 +2102,6 @@ impl NetworkAgentActor {
         }
     }
 
-    /// Ensures the shared `odorobo` table and a base chain exist.
     fn ensure_base_chain(
         chain: &str,
         chain_type: NfChainType,
@@ -2218,7 +2140,6 @@ impl NetworkAgentActor {
         Ok(())
     }
 
-    /// Yields the rules of one `odorobo` chain.
     fn rules_in_chain<'a>(
         objects: &'a [NfObject<'static>],
         chain: &str,
@@ -2250,7 +2171,6 @@ impl NetworkAgentActor {
         true
     }
 
-    /// Deletes anti-spoof rules whose TAP no longer exists (rules outlive process restarts).
     async fn prune_stale_antispoof_rules(handle: &Handle) -> Result<(), Report> {
         let ruleset = get_current_ruleset()
             .wrap_err("failed to fetch nftables ruleset for stale anti-spoof rules")?;
@@ -2313,7 +2233,6 @@ impl NetworkAgentActor {
         }
     }
 
-    /// Replaces the anti-spoof rules of a TAP with a rule for `address`.
     fn ensure_antispoof_rule(tap_name: &str, address: Ipv4Addr) -> Result<(), Report> {
         Self::ensure_base_chain(
             NFT_NIC_GUARD_CHAIN,
@@ -2388,10 +2307,7 @@ impl NetworkAgentActor {
         ))
     }
 
-    /// Drops traffic from an uplink TAP to another guest's address on this node.
-    ///
-    /// The rule sits at prerouting because the forward hook sees the VRF device as
-    /// the ingress interface, not the TAP the packet arrived on.
+    /// Prerouting: forward hook sees the VRF, not the TAP.
     fn uplink_isolation_rule(taps: &[String], addresses: &[Ipv4Addr]) -> NftRule<'static> {
         NftRule {
             family: NfFamily::IP,
@@ -2425,11 +2341,6 @@ impl NetworkAgentActor {
         }
     }
 
-    /// Rewrites the isolation rule for the current uplink TAPs and guest addresses.
-    ///
-    /// Guests of the shared segment all live in one routing table, so two local
-    /// `/32`s route straight to each other and never reach the router that holds
-    /// the policy. Dropping that traffic keeps it off the node.
     fn ensure_uplink_isolation(taps: &[String], addresses: &[Ipv4Addr]) -> Result<(), Report> {
         Self::ensure_base_chain(
             NFT_UPLINK_GUARD_CHAIN,
@@ -3095,7 +3006,6 @@ mod tests {
 
         let (connection, handle, _) = rtnetlink::new_connection()?;
         let netlink = tokio::spawn(connection);
-        // Cloud Hypervisor creates the TAP up while booting the VM.
         let tap = "vmtap-trans";
         handle
             .link()
@@ -3166,7 +3076,6 @@ mod tests {
             "detach must remove the anti-spoof rule"
         );
 
-        // A TAP that vanished before its detach is already quiesced.
         NetworkAgentActor::detach_tap(&handle, "vmtap-vanished").await?;
 
         handle.link().del(tap_index).execute().await?;
@@ -3186,7 +3095,6 @@ mod tests {
         let first = "vmtap-route-a";
         let second = "vmtap-route-b";
         for tap in [first, second] {
-            // Up: the kernel refuses a nexthop route via a down device.
             handle
                 .link()
                 .add(LinkDummy::new(tap).up().build())

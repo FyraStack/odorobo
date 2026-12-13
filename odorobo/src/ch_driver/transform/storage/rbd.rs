@@ -112,7 +112,6 @@ impl RbdImage {
         PathBuf::from(format!("/dev/rbd/{}/{}", self.pool, self.image))
     }
 
-    /// Acquire a new mapping. Never adopt another consumer's mapping.
     #[tracing::instrument(skip(self))]
     pub async fn map(&self) -> Result<PathBuf> {
         let rbd_path = self.rbd_path();
@@ -250,8 +249,7 @@ impl StorageDriver for RbdStorage {
                 .map(|(_, device)| device.as_str())
         };
         let Some(current_device) = current_device else {
-            // Original image detached; the saved device may now be another
-            // consumer's mapping. Never unmap by stale pathname existence.
+            // Device may be another consumer's now; never unmap by stale path.
             owned.remove(uri.as_str());
             crate::ch_driver::containers::RBD_RESERVATIONS
                 .lock()
@@ -308,8 +306,6 @@ mod tests {
 
     #[tokio::test]
     async fn unowned_failed_attempt_release_never_queries_or_unmaps_other_resources() {
-        // No RBD executable/cluster is needed: absence of an ownership token
-        // must return before any lookup, even if another mapping exists.
         RbdStorage::default()
             .release(&Url::parse("rbd://pool/existing-other-owner").unwrap())
             .await

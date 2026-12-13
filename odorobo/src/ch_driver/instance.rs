@@ -35,7 +35,6 @@ pub type ConsoleStream = std::fs::File;
 const DEFAULT_RUNTIME_ROOT_DIR: &str = "/run/odorobo";
 const RUNTIME_ROOT_ENV_VAR: &str = "ODOROBO_RUNTIME_DIR";
 
-/// mountinfo escapes whitespace and backslashes with octal sequences.
 fn decode_mount_path(value: &str) -> PathBuf {
     use std::os::unix::ffi::OsStringExt;
     let mut decoded = Vec::with_capacity(value.len());
@@ -160,7 +159,6 @@ impl VMInstance {
             .unwrap();
     }
 
-    /// Lifecycle placeholder before a hypervisor has been acquired.
     pub(super) fn stopped(id: &str) -> Self {
         let mut instance = Self::new(
             id,
@@ -172,7 +170,6 @@ impl VMInstance {
         instance
     }
 
-    /// Watch exit without transferring child ownership away from teardown.
     #[expect(
         clippy::significant_drop_tightening,
         reason = "the slot lock must cover both the stopping check and try_wait"
@@ -185,8 +182,7 @@ impl VMInstance {
         let stopping = std::sync::Arc::clone(&self.stopping);
         async move {
             loop {
-                // Hold the slot across the stopping check and try_wait so
-                // teardown cannot take the child in between.
+                // Hold lock across check + try_wait so teardown can't interleave.
                 let status = {
                     let mut slot = child.lock().await;
                     if stopping.load(std::sync::atomic::Ordering::Relaxed) {
@@ -418,8 +414,6 @@ impl VMInstance {
         self.runtime_dir().join(CONSOLE_SOCKET_FILE_NAME)
     }
 
-    /// Returns the UNIX socket path for this VM's workload virtio console,
-    /// which carries the workload's stdin, stdout and stderr.
     pub fn workload_console_socket_path(&self) -> PathBuf {
         self.runtime_dir().join(WORKLOAD_CONSOLE_SOCKET_FILE_NAME)
     }
@@ -543,8 +537,7 @@ impl VMInstance {
         ))
     }
 
-    /// Stop the VM/VMM without deleting runtime paths. Rootfs teardown must
-    /// finish before the separate purge step may traverse those paths.
+    /// Stop without purging; purge runs after rootfs teardown.
     pub async fn stop(&mut self) -> Result<()> {
         if self.stopped {
             return Ok(());
@@ -570,8 +563,7 @@ impl VMInstance {
             );
         }
 
-        // The exit watcher must not stop this actor in the middle of a
-        // retryable DeleteVM request. Teardown now owns the child lifecycle.
+        // Watcher must not stop the actor mid-delete; teardown owns the child.
         self.stopping
             .store(true, std::sync::atomic::Ordering::Relaxed);
         let vmm_shutdown = self.conn().shutdown_vmm().await;

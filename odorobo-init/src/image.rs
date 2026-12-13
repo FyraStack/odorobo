@@ -1,10 +1,4 @@
-//! The OCI image configuration the agent hands to the guest.
-//!
-//! The agent writes the image's config blob as `config.json`, adding an
-//! `odorobo` object for the launch options it controls, so this is the OCI
-//! image configuration document with the process settings under `config`.
-//! Unknown fields are ignored on purpose: labels, history and diff IDs are not
-//! the init's business, and future OCI additions must not break booting.
+//! OCI image config document handed to the guest.
 
 use std::io;
 
@@ -18,7 +12,6 @@ pub struct ImageConfigDocument {
     odorobo: OdoroboOptions,
 }
 
-/// Launch options odorobo adds next to the image's own config.
 #[derive(Debug, Default, Deserialize)]
 struct OdoroboOptions {
     #[serde(default)]
@@ -31,24 +24,17 @@ struct OdoroboOptions {
     hostname: Option<String>,
 }
 
-/// Static interface configuration the guest init applies itself, one entry per
-/// NIC whose addressing the host already knows.
 #[derive(Debug, Clone, Deserialize)]
 pub struct NicOptions {
-    /// MAC address that identifies the interface.
     pub mac: String,
-    /// Addresses with prefixes, `10.40.10.7/24`.
     #[serde(default)]
     pub addresses: Vec<String>,
-    /// Default route gateway.
     #[serde(default)]
     pub gateway: Option<String>,
-    /// Interface MTU.
     #[serde(default)]
     pub mtu: Option<u32>,
 }
 
-/// Writable-layer contract for the guest root, sent for ephemeral roots.
 #[derive(Debug, Default, Deserialize)]
 struct RootfsOptions {
     #[serde(default)]
@@ -57,7 +43,6 @@ struct RootfsOptions {
     tmpfs_upper_bytes: Option<u64>,
 }
 
-/// The OCI `config` object, in the casing the image config uses.
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct ImageConfig {
@@ -79,23 +64,18 @@ impl ImageConfigDocument {
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
     }
 
-    /// Whether the workload's stdin is attached to the workload console.
     pub const fn stdin(&self) -> bool {
         self.odorobo.stdin
     }
 
-    /// Static interface configuration for the guest.
     pub fn network(&self) -> &[NicOptions] {
         &self.odorobo.network
     }
 
-    /// UTS hostname the workload should see, when the host set one.
     pub fn hostname(&self) -> Option<&str> {
         self.odorobo.hostname.as_deref()
     }
 
-    /// Bytes of tmpfs the guest must provide as the ephemeral root's writable
-    /// upper; `None` mounts the image share as the workload root itself.
     pub fn tmpfs_upper_bytes(&self) -> Option<u64> {
         match self.odorobo.rootfs.as_ref() {
             Some(rootfs) if rootfs.mode.as_deref() == Some("ephemeral") => rootfs.tmpfs_upper_bytes,
@@ -105,7 +85,6 @@ impl ImageConfigDocument {
 }
 
 impl ImageConfig {
-    /// `ENTRYPOINT` followed by `CMD`, as a container runtime would exec it.
     pub fn args(&self) -> Vec<String> {
         self.entrypoint
             .iter()
@@ -119,7 +98,6 @@ impl ImageConfig {
         self.env.as_deref().unwrap_or_default()
     }
 
-    /// Empty `WorkingDir` means the image root, as in the OCI spec.
     pub fn working_dir(&self) -> &str {
         self.working_dir
             .as_deref()
@@ -127,7 +105,6 @@ impl ImageConfig {
             .unwrap_or("/")
     }
 
-    /// Empty `User` means root.
     pub fn user_spec(&self) -> Option<&str> {
         self.user
             .as_deref()

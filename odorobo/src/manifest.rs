@@ -141,10 +141,7 @@ pub struct DesiredState {
     /// The order of this array determines boot device order.
     #[serde(default)]
     pub storage: Vec<Storage>,
-    /// Container root filesystem: an OCI image materialized on the node and
-    /// served to the guest over virtiofs. The agent supervises virtiofsd and
-    /// boots the microVM kernel with an initramfs whose PID 1 mounts the share
-    /// (issues #112/#113). Storage-backed VMs leave this unset.
+    /// OCI rootfs over virtiofs; unset for storage-backed VMs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rootfs: Option<Rootfs>,
     #[serde(default)]
@@ -170,8 +167,6 @@ impl DesiredState {
         self.validate_storage()?;
         self.validate_networks()?;
         trace!(present = self.rootfs.is_some(), "validating rootfs");
-        // A virtiofs rootfs needs an image to serve; an empty reference would
-        // only fail later at pull time with a worse error.
         if self
             .rootfs
             .as_ref()
@@ -384,19 +379,14 @@ pub struct Storage {
     pub read_only: bool,
 }
 
-/// OCI image used as the guest root filesystem over virtiofs.
-/// The immutable composefs base is shared; all writable state is private per VM.
+/// OCI image as the guest root, over virtiofs.
 #[derive(Clone, Debug, Default, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Rootfs {
-    /// OCI image reference understood by `skopeo copy`.
     pub oci: String,
-    /// Write and lifecycle policy for this VM's root filesystem.
     #[serde(default)]
     pub mode: RootfsMode,
-    /// Attach the workload's stdin to the VM's workload console. Off by
-    /// default: a container that probes stdin for interactivity sees it
-    /// closed, which is what non-interactive workloads expect.
+    /// Attach stdin to the workload console (default off).
     #[serde(default)]
     pub stdin: bool,
     /// Replace the image's entrypoint for this VM. An empty list clears it.

@@ -13,7 +13,6 @@ pub(super) enum SyncDecision {
 }
 
 impl SyncDecision {
-    /// Acknowledges when there is nothing left to apply.
     const fn resolve(acknowledge: bool) -> Self {
         if acknowledge {
             Self::Acknowledge
@@ -48,16 +47,13 @@ struct Owner {
 
 #[derive(Default)]
 pub(super) struct NetworkSyncFence {
-    /// The manager lifetime this node follows.
     manager: Option<ActorId>,
-    /// Manager lifetimes this node has seen replaced; their updates are refused.
     retired_managers: HashSet<ActorId>,
     seen: HashMap<String, SeenIntent>,
     owners: HashMap<Resource, Owner>,
 }
 
 impl NetworkSyncFence {
-    /// Decides whether to apply an update; a rejected update leaves the fence unchanged.
     pub fn begin(&mut self, intent: &SyncNetwork) -> Result<SyncDecision, &'static str> {
         if self.retired_managers.contains(&intent.manager_id) {
             return Err("the manager that sent this update has been replaced");
@@ -87,7 +83,6 @@ impl NetworkSyncFence {
         Ok(SyncDecision::resolve(obsolete))
     }
 
-    /// Retires the previous manager lifetime once a different one is accepted.
     fn follow_manager(&mut self, manager_id: ActorId) {
         if let Some(previous) = self.manager.replace(manager_id)
             && previous != manager_id
@@ -97,7 +92,6 @@ impl NetworkSyncFence {
         }
     }
 
-    /// Validates the ownership context; returns the owner to install, if it changes.
     fn adopted_owner(&self, intent: &SyncNetwork) -> Result<Option<Owner>, &'static str> {
         let key = resource(intent.update.network());
         if intent.owners_revision < intent.revision {
@@ -127,7 +121,6 @@ impl NetworkSyncFence {
         }))
     }
 
-    /// Decides from the same manager's last-seen intent; `None` means the intent is new.
     fn replayed(
         &self,
         intent: &SyncNetwork,
@@ -164,7 +157,6 @@ impl NetworkSyncFence {
     }
 }
 
-/// Whether the active owner already covers the update, so it needs no mutation.
 fn is_obsolete(update: &NetworkUpdate, active: Option<&Network>) -> bool {
     match update {
         NetworkUpdate::Ensure(expected) => active != Some(expected),

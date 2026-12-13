@@ -70,7 +70,6 @@ const fn default_evpn_asn() -> u32 {
 pub struct EvpnConfig {
     /// Underlay network; this node's VTEP is its one local address inside it.
     pub underlay: Ipv4Net,
-    /// BGP autonomous system shared by the fabric.
     #[serde(default = "default_evpn_asn")]
     pub asn: u32,
 }
@@ -86,18 +85,13 @@ pub struct NetworkConfig {
     pub uplink: Option<UplinkConfig>,
 }
 
-/// Public addressing for guests without routing them through a network object.
-///
-/// The node moves `interface` into a VRF of its own, answers ARP out of `pool`
-/// for the guests it hosts, and forwards their traffic to `gateway`. Nothing is
-/// announced: the upstream router keeps the pool as a connected route.
+/// EVPN fabric membership for routed networks.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct UplinkConfig {
     /// Interface facing the upstream router, already on the public segment.
     pub interface: String,
     /// Addresses guests may take; the node answers for them with proxy ARP.
     pub pool: Ipv4Net,
-    /// Next hop for guest traffic, normally the routers' segment address.
     pub gateway: Ipv4Addr,
     #[serde(default)]
     pub mtu: Option<u16>,
@@ -132,11 +126,7 @@ pub enum NetworkMode {
         subnet: Ipv4Net,
         gateway: Ipv4Addr,
     },
-    /// Node-local routed network.
-    ///
-    /// One VRF on this node with the gateway on every guest TAP and each guest
-    /// keeping its own address. Nothing is announced to the EVPN fabric, and
-    /// guests need a static address (there is no DHCP).
+    /// Node-local VRF; guests need static addresses.
     NodeVrf {
         subnet: Ipv4Net,
         /// Defaults to the first host address of `subnet`.
@@ -144,8 +134,7 @@ pub enum NetworkMode {
         gateway: Option<Ipv4Addr>,
         #[serde(default)]
         mtu: Option<u16>,
-        /// Masquerade guest traffic onto this interface; without it the
-        /// network only routes between its own guests and the host.
+        /// Masquerade egress; without it guests only reach the host network.
         #[serde(default)]
         upstream_iface: Option<String>,
     },

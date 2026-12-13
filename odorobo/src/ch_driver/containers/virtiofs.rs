@@ -1,5 +1,3 @@
-//! Actor-owned virtiofsd supervision.
-
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -12,14 +10,10 @@ use tracing::{debug, warn};
 
 use super::ROOTFS_TAG;
 
-/// vhost-user socket path for a VM's rootfs device. Single source of truth
-/// shared with the manifest conversion's `FsConfig` so the actor's virtiofsd
-/// supervisor and the CH fs device config always agree.
 pub fn socket_path_for(vmid: &str) -> PathBuf {
     crate::ch_driver::VMInstance::runtime_dir_for(vmid).join(format!("{ROOTFS_TAG}.sock"))
 }
 
-/// Resolve the virtiofsd binary (Fedora ships it in /usr/libexec, not PATH).
 pub fn virtiofsd_path() -> Option<PathBuf> {
     if let Ok(output) = std::process::Command::new("which")
         .arg("virtiofsd")
@@ -35,19 +29,12 @@ pub fn virtiofsd_path() -> Option<PathBuf> {
     libexec.exists().then_some(libexec)
 }
 
-/// Everything needed to (re)spawn one virtiofsd instance.
 #[derive(Debug, Clone)]
 pub struct VirtiofsdSpec {
-    /// Binary to run (normally `virtiofsd_path()`; override in tests).
     pub program: PathBuf,
-    /// vhost-user socket the Cloud Hypervisor process connects to.
     pub socket: PathBuf,
-    /// Directory (the composefs mount) served to the guest.
     pub shared_dir: PathBuf,
-    /// Log file for virtiofsd stdout/stderr.
     pub log: PathBuf,
-    /// Deny the guest every write into the share (an ephemeral root writes to
-    /// its own tmpfs upper instead).
     pub read_only: bool,
 }
 
@@ -58,10 +45,7 @@ pub(super) struct SupState {
     pub ready: AtomicBool,
 }
 
-/// Runs virtiofsd as a supervised child of the VM actor for the VM's
-/// lifetime: restarts with capped backoff on unexpected exit, stopped with
-/// the actor. Children are `kill_on_drop`, so even an abrupt actor kill does
-/// not leak the process.
+/// kill_on_drop: a dead actor can't leak virtiofsd.
 pub struct VirtioFsSupervisor {
     spec: VirtiofsdSpec,
     state: Arc<SupState>,
@@ -71,18 +55,14 @@ pub struct VirtioFsSupervisor {
 
 impl Drop for VirtioFsSupervisor {
     fn drop(&mut self) {
-        // Dropping a JoinHandle alone detaches it. Abort the task so its
-        // kill_on_drop child cannot outlive a cancelled startup or actor.
         self.state.shutdown.store(true, Ordering::Relaxed);
         self.abort.abort();
     }
 }
 
 impl VirtioFsSupervisor {
-    /// Start supervising a virtiofsd instance for this spec.
     pub fn start(spec: VirtiofsdSpec) -> Self {
-        // A stale socket from a previous run would make CH connect to
-        // nothing; virtiofsd also refuses to replace an existing socket.
+        // Stale socket would mislead CH, and virtiofsd won't replace it.
         std::fs::remove_file(&spec.socket).ok();
 
         let state = Arc::new(SupState {
@@ -101,14 +81,10 @@ impl VirtioFsSupervisor {
         }
     }
 
-    /// Number of unexpected exits / failed spawns since start
-    /// (observability and tests).
     pub fn restarts(&self) -> u32 {
         self.state.restarts.load(Ordering::Relaxed)
     }
 
-    /// Wait until the vhost-user socket exists (virtiofsd creates it at
-    /// startup) so CH can attach the fs device.
     pub async fn wait_socket_ready(&self, timeout: Duration) -> Result<()> {
         let started = tokio::time::Instant::now();
         loop {
@@ -126,7 +102,6 @@ impl VirtioFsSupervisor {
         }
     }
 
-    /// Stop supervising and kill the running child, if any.
     pub async fn stop(&self) {
         self.stop_with_timeout(Duration::from_secs(5)).await;
     }
@@ -137,8 +112,6 @@ impl VirtioFsSupervisor {
         // Serialize concurrent stop calls until the child has been reaped.
         let mut slot = self.task.lock().await;
         if let Some(task) = slot.as_mut() {
-            // Give the loop a moment to observe the shutdown flag and reap
-            // the child; abort (kill_on_drop) as a backstop.
             if tokio::time::timeout(timeout, &mut *task).await.is_err() {
                 warn!("virtiofsd supervisor task did not exit in time; aborting");
                 task.abort();
@@ -149,7 +122,6 @@ impl VirtioFsSupervisor {
     }
 }
 
-/// Spawn, reap and restart virtiofsd until the shutdown flag is set.
 async fn supervise_virtiofsd(spec: VirtiofsdSpec, state: Arc<SupState>) {
     // Backoff doubles from one second up to 30 so a crash loop stays cheap.
     let mut backoff_secs: u64 = 1;
@@ -191,8 +163,6 @@ async fn supervise_virtiofsd(spec: VirtiofsdSpec, state: Arc<SupState>) {
     debug!("virtiofsd supervisor loop exiting");
 }
 
-/// Build the virtiofsd command with its log attached; `None` means the log
-/// cannot be opened and the supervisor must stop.
 fn virtiofsd_command(spec: &VirtiofsdSpec) -> Option<Command> {
     let log = match std::fs::OpenOptions::new()
         .create(true)
@@ -229,8 +199,6 @@ fn virtiofsd_command(spec: &VirtiofsdSpec) -> Option<Command> {
     Some(cmd)
 }
 
-/// Reap the child and drop its socket generation, so the next one starts
-/// clean and ready only describes the live child.
 async fn wait_for_exit(
     mut child: tokio::process::Child,
     state: &SupState,
@@ -262,7 +230,6 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
-    /// Scratch directory removed on drop, including when the test panics.
     struct TestDir(PathBuf);
 
     impl TestDir {
@@ -284,7 +251,6 @@ mod tests {
         }
     }
 
-    /// Poll `condition` every 10 ms for a second, then fail with `description`.
     async fn eventually(description: &str, mut condition: impl FnMut() -> bool) {
         for _ in 0..100 {
             if condition() {
@@ -295,7 +261,6 @@ mod tests {
         panic!("timed out waiting for {description}");
     }
 
-    /// Write an executable stub and return its path.
     fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
         let path = dir.join(name);
         std::fs::write(&path, body).unwrap();
@@ -303,7 +268,6 @@ mod tests {
         path
     }
 
-    /// Spec whose socket, share and log all live in `dir`.
     fn spec_in(dir: &Path, program: PathBuf) -> VirtiofsdSpec {
         VirtiofsdSpec {
             program,
@@ -352,8 +316,6 @@ mod tests {
     #[tokio::test]
     async fn supervisor_replaces_stale_socket_generation() {
         let dir = TestDir::new("socket-restart");
-        // Only the socket pathname matters here, so a touched file stands in
-        // for a bound socket; no guest connects in this test.
         let program = script(
             dir.path(),
             "stub",
@@ -410,7 +372,6 @@ if [ "$count" -eq 1 ]; then sleep 0.15; else sleep 100; fi
     #[tokio::test]
     async fn supervisor_restarts_dead_processes_and_stop_is_final() {
         let dir = TestDir::new("sup-restart");
-        // /bin/false rejects virtiofsd's arguments and exits instantly.
         let supervisor = VirtioFsSupervisor::start(spec_in(dir.path(), "/bin/false".into()));
 
         eventually("the dead process to be restarted", || {

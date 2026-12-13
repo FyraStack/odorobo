@@ -37,9 +37,7 @@ struct Retirement {
     awaiting: AHashMap<ActorId, NodeIdentity>,
 }
 
-// damn this really needs a proper etcd sync instead of
-// distributed over libp2p -cappy
-// todo: rewrite to watcher after #109
+// TODO(#109): replace libp2p sync with an etcd watcher.
 pub(super) struct NetworkSync<R = RemoteActorRef<NetworkAgentActor>> {
     revision: u64,
     next_attempt: u64,
@@ -271,7 +269,6 @@ impl<R> NetworkSync<R> {
         }
     }
 
-    /// Applies one attempt's results; only the target's current attempt frees it for a retry.
     #[tracing::instrument(level = "debug", skip(self, results), fields(actor_id = %actor_id, attempt))]
     fn finish_attempt(&mut self, actor_id: ActorId, attempt: u64, results: Vec<SyncResult>) {
         let Some(target) = self.targets.get_mut(&actor_id) else {
@@ -536,7 +533,6 @@ async fn send_update(
     }
 }
 
-/// Probes a discovered actor for the node identity used to match holders.
 #[tracing::instrument(level = "debug", skip(actor_ref), fields(actor_id = %actor_ref.id()))]
 async fn observe_network_actor(
     actor_ref: RemoteActorRef<NetworkAgentActor>,

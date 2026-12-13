@@ -1,5 +1,3 @@
-//! Shared fixtures for the container rootfs tests.
-
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -10,7 +8,6 @@ use super::oci::normalized_arch;
 use super::process::Tool;
 use super::to_hex;
 
-/// Unique scratch directory, created on construction and removed on drop.
 pub struct TempDir(PathBuf);
 
 impl TempDir {
@@ -44,7 +41,6 @@ impl Drop for TempDir {
     }
 }
 
-/// Build an in-memory tar archive.
 pub fn tar_bytes<F: FnOnce(&mut tar::Builder<&mut Vec<u8>>)>(build: F) -> Vec<u8> {
     let mut bytes = Vec::new();
     let mut tar = tar::Builder::new(&mut bytes);
@@ -54,7 +50,6 @@ pub fn tar_bytes<F: FnOnce(&mut tar::Builder<&mut Vec<u8>>)>(build: F) -> Vec<u8
     bytes
 }
 
-/// A GNU header with the given type, mode, and owner; size is set on append.
 pub fn header(entry_type: tar::EntryType, mode: u32, uid: u64, gid: u64) -> tar::Header {
     let mut header = tar::Header::new_gnu();
     header.set_entry_type(entry_type);
@@ -95,14 +90,10 @@ fn put_blob(layout: &Path, bytes: &[u8]) -> String {
     format!("sha256:{hex}")
 }
 
-/// Single-layer OCI layout with a multi-platform index, under `base/layout`.
 #[derive(Clone, Copy)]
 pub struct OciFixture<'a> {
-    /// Byte filling the 16 KiB `/etc/x` payload.
     pub fill: u8,
-    /// Whether the layer provides the `/run` scratch mount point.
     pub include_run: bool,
-    /// Static binary installed as `/bin/sh`.
     pub init_binary: Option<&'a Path>,
 }
 
@@ -177,12 +168,10 @@ impl OciFixture<'_> {
     }
 }
 
-/// `oci:` image reference for a fixture layout's `latest` tag.
 pub fn oci_ref(layout: &Path) -> String {
     format!("oci:{}:latest", layout.display())
 }
 
-/// `mount -t <fstype> <fstype> [-o <options>] <target>`, ordered like product mounts.
 pub(super) async fn mount(fstype: &str, options: Option<String>, target: &Path) {
     let mut args = vec!["-t".to_owned(), fstype.to_owned(), fstype.to_owned()];
     args.extend(
@@ -193,14 +182,12 @@ pub(super) async fn mount(fstype: &str, options: Option<String>, target: &Path) 
     Tool::ORDERED.run("mount", args, &[target]).await.unwrap();
 }
 
-/// `sh -c script sh dir`, so the script addresses the test dir as `$1`.
 pub fn sh_in(dir: &Path, script: &str) -> tokio::process::Command {
     let mut command = tokio::process::Command::new("sh");
     command.arg("-c").arg(script).arg("sh").arg(dir);
     command
 }
 
-/// Poll briefly until `path` exists.
 pub async fn wait_for_path(path: &Path) {
     for _ in 0..100 {
         if path.exists() {
