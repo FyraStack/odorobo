@@ -269,7 +269,7 @@ impl Message<DeleteVM> for AgentActor {
             }
         }
 
-        DeleteVMReply
+        DeleteVMReply { error: None }
     }
 }
 
@@ -311,12 +311,17 @@ impl Message<GetVMInfo> for AgentActor {
             return ForwardedReply::from_ok(GetVMInfoReply {
                 vmid: Ulid::nil(),
                 config: None,
+                observed: None,
             });
         };
 
         let Some(actor_ref) = Self::lookup_vm_actor(vmid).await else {
             warn!(vm_id = %vmid, "VM actor not found for info lookup");
-            return ForwardedReply::from_ok(GetVMInfoReply { vmid, config: None });
+            return ForwardedReply::from_ok(GetVMInfoReply {
+                vmid,
+                config: None,
+                observed: None,
+            });
         };
 
         ctx.forward(&actor_ref, msg).await
