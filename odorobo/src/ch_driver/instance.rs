@@ -79,7 +79,7 @@ impl From<ChClientError> for ChApiError {
 }
 
 impl VMInstance {
-    fn new(
+    pub(crate) fn new(
         id: &str,
         ch_socket_path: PathBuf,
         transformer: Option<TransformChain>,
