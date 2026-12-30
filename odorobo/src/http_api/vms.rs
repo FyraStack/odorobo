@@ -103,7 +103,7 @@ async fn console_history(
 /// VM configuration updates are not supported by the scheduler yet.
 async fn update_vm(Path(VmId(_vmid)): Path<VmId>) -> axum::response::Response {
     (
-        axum::http::StatusCode::NOT_IMPLEMENTED,
+        http::StatusCode::NOT_IMPLEMENTED,
         Json(serde_json::json!({
             "message": "VM configuration updates are not supported"
         })),

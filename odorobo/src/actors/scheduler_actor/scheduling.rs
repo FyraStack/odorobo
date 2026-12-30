@@ -63,17 +63,7 @@ impl SchedulerActor {
             .pending_resources_cache
             .as_ref()
             .expect("pending resources cache was just initialized");
-        let mut best_agent = None;
-        let mut best_score = AgentScore::REJECTED;
-
-        for agent in self.agent_data_cache.values() {
-            let score = self.score_agent(msg, agent, pending_resources);
-
-            if score > best_score {
-                best_agent = Some(agent.actor_ref.clone());
-                best_score = score;
-            }
-        }
+        let (best_score, best_agent) = self.best_agent(msg, pending_resources);
 
         info!(?best_score, ?best_agent, "best agent");
 
@@ -92,18 +82,30 @@ impl SchedulerActor {
             .expect("pending resources cache was just initialized");
         msgs.iter()
             .map(|msg| {
-                let mut best_agent = None;
-                let mut best_score = AgentScore::REJECTED;
-                for agent in self.agent_data_cache.values() {
-                    let score = self.score_agent(msg, agent, pending_resources);
-                    if score > best_score {
-                        best_agent = Some(agent.actor_ref.clone());
-                        best_score = score;
-                    }
-                }
+                let (_, best_agent) = self.best_agent(msg, pending_resources);
                 best_agent.ok_or_eyre("No valid agents found.")
             })
             .collect()
+    }
+
+    fn best_agent(
+        &self,
+        msg: &CreateVM,
+        pending_resources: &AHashMap<ActorId, (u32, u64)>,
+    ) -> (AgentScore, Option<RemoteActorRef<AgentActor>>) {
+        let mut best_agent = None;
+        let mut best_score = AgentScore::REJECTED;
+
+        for agent in self.agent_data_cache.values() {
+            let score = self.score_agent(msg, agent, pending_resources);
+
+            if score > best_score {
+                best_agent = Some(agent.actor_ref.clone());
+                best_score = score;
+            }
+        }
+
+        (best_score, best_agent)
     }
 
     /// Scores one agent from cached state without performing network I/O.

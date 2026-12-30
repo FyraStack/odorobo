@@ -72,7 +72,7 @@ impl Actor for DhcpActor {
         &mut self,
         _actor_ref: WeakActorRef<Self>,
         _reason: ActorStopReason,
-    ) -> std::result::Result<(), Self::Error> {
+    ) -> Result<(), Self::Error> {
         if let Some(mut dnsmasq_process) = self.dnsmasq_process.take() {
             dnsmasq_process
                 .start_kill()
@@ -83,6 +83,29 @@ impl Actor for DhcpActor {
 
         Ok(())
     }
+}
+
+async fn create_bridge(
+    handle: &Handle,
+    bridge: &str,
+) -> Result<rtnetlink::packet_route::link::LinkMessage, Report> {
+    let new_bridge = LinkBridge::new(bridge).up().build();
+    handle
+        .link()
+        .add(new_bridge)
+        .execute()
+        .await
+        .wrap_err_with(|| format!("failed to create bridge {bridge}"))?;
+
+    handle
+        .link()
+        .get()
+        .match_name(bridge.to_owned())
+        .execute()
+        .next()
+        .await
+        .ok_or_else(|| eyre!("bridge {bridge} was not found after creation"))?
+        .wrap_err_with(|| format!("failed to query bridge {bridge} after creation"))
 }
 
 async fn ensure_address(
@@ -372,25 +395,7 @@ impl Actor for NetworkAgentActor {
                 if nl_err.raw_code() == -libc::ENODEV =>
             {
                 info!(bridge = %common.bridge, "bridge not found during lookup, creating it");
-                let new_bridge = LinkBridge::new(&common.bridge).up().build();
-                handle
-                    .link()
-                    .add(new_bridge)
-                    .execute()
-                    .await
-                    .wrap_err_with(|| format!("failed to create bridge {}", common.bridge))?;
-
-                handle
-                    .link()
-                    .get()
-                    .match_name(common.bridge.clone())
-                    .execute()
-                    .next()
-                    .await
-                    .ok_or_else(|| eyre!("bridge {} was not found after creation", common.bridge))?
-                    .wrap_err_with(|| {
-                        format!("failed to query bridge {} after creation", common.bridge)
-                    })?
+                create_bridge(&handle, &common.bridge).await?
             }
             Some(Err(err)) => {
                 return Err(err)
@@ -398,25 +403,7 @@ impl Actor for NetworkAgentActor {
             }
             None => {
                 info!(bridge = %common.bridge, "creating new bridge");
-                let new_bridge = LinkBridge::new(&common.bridge).up().build();
-                handle
-                    .link()
-                    .add(new_bridge)
-                    .execute()
-                    .await
-                    .wrap_err_with(|| format!("failed to create bridge {}", common.bridge))?;
-
-                handle
-                    .link()
-                    .get()
-                    .match_name(common.bridge.clone())
-                    .execute()
-                    .next()
-                    .await
-                    .ok_or_else(|| eyre!("bridge {} was not found after creation", common.bridge))?
-                    .wrap_err_with(|| {
-                        format!("failed to query bridge {} after creation", common.bridge)
-                    })?
+                create_bridge(&handle, &common.bridge).await?
             }
         };
 
@@ -447,79 +434,66 @@ impl Actor for NetworkAgentActor {
             "network actor startup configuration resolved"
         );
 
-        match actor.config.network_mode.clone() {
+        let (subnet, gateway, address_purpose) = match &actor.config.network_mode {
             NetworkMode::HostonlyNat {
                 subnet, gateway, ..
-            } => {
-                info!(
-                    bridge = %actor.common.bridge,
-                    gateway = %gateway,
-                    prefix_len = subnet.prefix_len(),
-                    "ensuring host-only NAT bridge gateway address"
-                );
-
-                ensure_address(
-                    &actor.netlink_handle,
-                    bridge.header.index,
-                    &actor.common.bridge,
-                    gateway,
-                    subnet.prefix_len(),
-                )
-                .await
-                .wrap_err_with(|| {
-                    format!(
-                        "failed to ensure gateway {}/{} exists on bridge {}",
-                        gateway,
-                        subnet.prefix_len(),
-                        actor.common.bridge
-                    )
-                })?;
-
-                let upstream_iface =
-                    actor.common.upstream_iface.as_deref().ok_or_else(|| {
-                        eyre!("host-only NAT mode requires an upstream interface")
-                    })?;
-
-                info!(
-                    bridge = %common_bridge,
-                    upstream_iface = upstream_iface,
-                    "host-only NAT uses routed upstream interface rather than bridge master"
-                );
-
-                Self::ensure_nat_rules(&common_bridge, &common_subnet, upstream_iface)
-                    .wrap_err_with(|| {
-                        format!(
-                            "failed to ensure nftables NAT rules for bridge {common_bridge} and upstream {upstream_iface}"
-                        )
-                    })?;
-            }
+            } => (
+                *subnet,
+                *gateway,
+                "ensuring host-only NAT bridge gateway address",
+            ),
             NetworkMode::Bridged {
                 subnet, gateway, ..
-            } => {
-                info!(
-                    bridge = %actor.common.bridge,
-                    gateway = %gateway,
-                    prefix_len = subnet.prefix_len(),
-                    "ensuring bridged mode host address on bridge"
-                );
+            } => (
+                *subnet,
+                *gateway,
+                "ensuring bridged mode host address on bridge",
+            ),
+        };
 
-                ensure_address(
-                    &actor.netlink_handle,
-                    bridge.header.index,
-                    &actor.common.bridge,
-                    gateway,
-                    subnet.prefix_len(),
-                )
-                .await
+        info!(
+            bridge = %actor.common.bridge,
+            gateway = %gateway,
+            prefix_len = subnet.prefix_len(),
+            "{address_purpose}"
+        );
+
+        ensure_address(
+            &actor.netlink_handle,
+            bridge.header.index,
+            &actor.common.bridge,
+            gateway,
+            subnet.prefix_len(),
+        )
+        .await
+        .wrap_err_with(|| {
+            format!(
+                "failed to ensure gateway {}/{} exists on bridge {}",
+                gateway,
+                subnet.prefix_len(),
+                actor.common.bridge
+            )
+        })?;
+
+        if matches!(actor.config.network_mode, NetworkMode::HostonlyNat { .. }) {
+            let upstream_iface = actor
+                .common
+                .upstream_iface
+                .as_deref()
+                .ok_or_else(|| eyre!("host-only NAT mode requires an upstream interface"))?;
+
+            info!(
+                bridge = %common_bridge,
+                upstream_iface = upstream_iface,
+                "host-only NAT uses routed upstream interface rather than bridge master"
+            );
+
+            Self::ensure_nat_rules(&common_bridge, &common_subnet, upstream_iface)
                 .wrap_err_with(|| {
                     format!(
-                        "failed to ensure gateway {}/{} exists on bridge {}",
-                        gateway,
-                        subnet.prefix_len(),
-                        actor.common.bridge
+                        "failed to ensure nftables NAT rules for bridge {common_bridge} and upstream {upstream_iface}"
                     )
                 })?;
-            }
         }
 
         Ok(actor)
@@ -529,7 +503,7 @@ impl Actor for NetworkAgentActor {
         &mut self,
         _actor_ref: WeakActorRef<Self>,
         reason: ActorStopReason,
-    ) -> std::result::Result<(), Self::Error> {
+    ) -> Result<(), Self::Error> {
         match reason {
             ActorStopReason::Normal => {
                 info!(bridge = %self.common.bridge, "stopping network agent");

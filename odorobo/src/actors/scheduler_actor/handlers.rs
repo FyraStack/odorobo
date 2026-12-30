@@ -7,6 +7,7 @@ use ahash::AHashMap;
 use kameo::prelude::*;
 use stable_eyre::{Report, eyre::eyre};
 use tracing::{info, warn};
+use ulid::Ulid;
 
 use crate::ch_driver::actor::VMActor;
 use crate::messages::vm::{
@@ -18,6 +19,12 @@ use crate::messages::{Ping, Pong};
 use crate::utils::actor_names::vm_actor_id;
 
 use super::{CachedActorKind, CachedVMActor, SchedulerActor, VmLifecycle, VmPlacement};
+
+async fn find_vm(vmid: Ulid) -> Result<RemoteActorRef<VMActor>, Report> {
+    RemoteActorRef::<VMActor>::lookup(vm_actor_id(vmid))
+        .await?
+        .ok_or_else(|| eyre!("VM not found"))
+}
 
 /// Owns scheduler initialization and cleanup for linked remote actors.
 ///
@@ -162,13 +169,9 @@ impl Message<GetConsoleHistory> for SchedulerActor {
         msg: GetConsoleHistory,
         _ctx: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
-        let vm = RemoteActorRef::<VMActor>::lookup(vm_actor_id(msg.vmid)).await?;
+        let vm = find_vm(msg.vmid).await?;
         tracing::trace!(?vm, vmid = %msg.vmid, "GetConsoleHistory");
-        if let Some(vm) = vm {
-            Ok(vm.ask(&msg).await?)
-        } else {
-            Err(eyre!("VM not found"))
-        }
+        Ok(vm.ask(&msg).await?)
     }
 }
 
@@ -180,18 +183,14 @@ impl Message<SendConsoleInput> for SchedulerActor {
         msg: SendConsoleInput,
         _ctx: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
-        let vm = RemoteActorRef::<VMActor>::lookup(vm_actor_id(msg.vmid)).await?;
+        let vm = find_vm(msg.vmid).await?;
         tracing::trace!(
             ?vm,
             vmid = %msg.vmid,
             bytes = msg.input.len(),
             "SendConsoleInput"
         );
-        if let Some(vm) = vm {
-            Ok(vm.ask(&msg).await?)
-        } else {
-            Err(eyre!("VM not found"))
-        }
+        Ok(vm.ask(&msg).await?)
     }
 }
 
@@ -204,15 +203,11 @@ impl Message<DeleteVM> for SchedulerActor {
         msg: DeleteVM,
         _ctx: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
-        let vm = RemoteActorRef::<VMActor>::lookup(vm_actor_id(msg.vmid)).await?;
+        let vm = find_vm(msg.vmid).await?;
         tracing::trace!(?vm, "DeleteVM");
-        if let Some(vm) = vm {
-            vm.tell(&msg).send()?;
-            self.remove_vm_intent(msg.vmid);
-            Ok(DeleteVMReply)
-        } else {
-            Err(eyre!("VM not found"))
-        }
+        vm.tell(&msg).send()?;
+        self.remove_vm_intent(msg.vmid);
+        Ok(DeleteVMReply)
     }
 }
 
@@ -225,15 +220,11 @@ impl Message<ShutdownVM> for SchedulerActor {
         msg: ShutdownVM,
         _ctx: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
-        let vm = RemoteActorRef::<VMActor>::lookup(vm_actor_id(msg.vmid)).await?;
+        let vm = find_vm(msg.vmid).await?;
         tracing::trace!(?vm, "ShutdownVM");
-        if let Some(vm) = vm {
-            vm.tell(&msg).send()?;
-            self.remove_vm_intent(msg.vmid);
-            Ok(ShutdownVMReply)
-        } else {
-            Err(eyre!("VM not found"))
-        }
+        vm.tell(&msg).send()?;
+        self.remove_vm_intent(msg.vmid);
+        Ok(ShutdownVMReply)
     }
 }
 
