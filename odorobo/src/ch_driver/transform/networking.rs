@@ -7,25 +7,12 @@ use tracing::info;
 
 use super::ConfigTransform;
 
-/// Rewrites odorobo-local network URI references into deterministic TAP device names.
-///
-/// Expected input shape:
-/// - `net.id = Some("net://<network_id>")`
-///
-/// Rewritten output:
-/// - `net.id = Some("net://<network_id>")`
-/// - `net.tap = Some("vmtap-<vmid>-<network_id>")`
-///
-/// This lets Cloud Hypervisor use a known TAP name instead of relying on runtime
-/// auto-generated TAP names, which are not reflected back in VM info reliably,
-/// while preserving the Odorobo-local URI marker for later hook logic.
-///
-/// Notes:
-/// - The TAP name is deterministic per `(vmid, network_id)`.
-/// - We intentionally do not create the TAP device here yet; this transformer only
-///   mutates the VM config into a host-specific concrete value.
-/// - `network_id` is restricted to a conservative character set suitable for Linux
-///   interface naming and CH IDs.
+/* turns `net://<network_id>` into a fixed `vmtap-<vmid>-<network_id>` TAP name
+ *
+ * we pick the name ourselves bc CH doesn't reliably report its auto-generated
+ * TAP names back in VM info. the net:// id stays so the networking hook can
+ * find it later. this only rewrites the config, it doesn't create the TAP
+ */
 #[derive(Debug, Clone)]
 pub struct NetworkTransform;
 
@@ -95,10 +82,9 @@ fn deterministic_tap_name(vmid: &str, network_id: &str) -> String {
     let mut vmid_part = sanitize_component(vmid);
     let mut network_part = sanitize_component(network_id);
 
-    // Linux interface names are typically limited to 15 bytes.
-    // Prefer keeping some of both the VMID and network id rather than truncating
-    // one side entirely. For VMIDs we keep the suffix rather than the prefix,
-    // because ULID prefixes are timestamp-derived and less useful for uniqueness.
+    // linux caps interface names at 15 bytes, so keep a bit of both ids.
+    // we keep the end of the VMID bc ULID prefixes are timestamps and VMs made
+    // close together would collide
     let separator_len = 2; // two '-'
     let fixed_len = TAP_PREFIX.len().saturating_add(separator_len);
     let available = MAX_IFNAME_LEN.saturating_sub(fixed_len);

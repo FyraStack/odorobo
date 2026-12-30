@@ -69,7 +69,7 @@ pub struct NetworkConfig {
 /// L3 routing configuration for guests
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub enum NetworkMode {
-    /// Private guest bridge with host-side gateway and outbound NAT.
+    /// Private guest bridge with the gateway on the host and outbound NAT
     HostonlyNat {
         #[serde(default = "default_bridge_name")]
         bridge: String,
@@ -80,16 +80,9 @@ pub enum NetworkMode {
         #[serde(default = "default_upstream_iface")]
         upstream_iface: String,
     },
-    /// Flat bridge mode for operator-managed uplinks.
-    ///
-    /// The agent should only ensure that the bridge exists, is up, and has the
-    /// configured host address on it. It should not automatically enslave a
-    /// physical uplink into the bridge. Operators are expected to attach the
-    /// upstream interface themselves and handle any host networking migration
-    /// required for their environment.
-    ///
-    /// Per-VM TAP devices can still be attached to this bridge in the same way
-    /// as NAT mode.
+    /// Flat bridge. The agent only makes sure the bridge exists, is up, and has
+    /// the host address. Attaching the physical uplink is up to you, the agent
+    /// won't touch it. VM TAPs get attached the same way as in NAT mode
     Bridged {
         bridge: String,
         subnet: Ipv4Net,

@@ -1,9 +1,3 @@
-//! Stable Odorobo VM intent manifest.
-//!
-//! This module deliberately does not mirror Cloud Hypervisor's `VmConfig`.
-//! The manifest is the provider-neutral desired state exchanged with Odorobo;
-//! provider-specific configuration is produced by the driver.
-
 use std::{collections::BTreeMap, path::Path};
 
 use schemars::JsonSchema;
@@ -11,11 +5,8 @@ use serde::{Deserialize, Serialize, de::Error as DeError};
 use thiserror::Error;
 use ulid::Ulid;
 
-/// Version of the provider-neutral manifest contract.
-///
-/// This is intentionally independent from the Cloud Hypervisor API version. A
-/// driver may translate one manifest version into a different provider API
-/// shape, while callers continue to exchange the same Odorobo-level intent.
+// versioned separately from the Cloud Hypervisor API so a CH bump doesn't
+// force every caller onto a new manifest
 pub const MANIFEST_VERSION: u32 = 1;
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -56,15 +47,14 @@ pub enum ManifestError {
 #[derive(Clone, Debug, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct VmManifest {
-    /// Version of this manifest's serialized contract, not the hypervisor API.
+    /// Manifest format version, unrelated to the Cloud Hypervisor API version
     pub api_version: u32,
-    /// Stable identity used to correlate desired state with runtime reports.
+    /// VM ID (ULID)
     #[schemars(with = "String")]
     pub id: Ulid,
-    /// Control-plane intent that Odorobo should reconcile onto a node.
+    /// What the control plane wants the VM to look like
     pub desired: DesiredState,
-    /// Runtime information reported by Odorobo; it must not be treated as input
-    /// when calculating the next desired provider configuration.
+    /// Runtime state reported by Odorobo. Ignored as input
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed: Option<ObservedState>,
 }
@@ -97,11 +87,8 @@ impl<'de> Deserialize<'de> for VmManifest {
 }
 
 impl VmManifest {
-    /// Checks contract-level invariants before a provider-specific conversion.
-    ///
-    /// Keeping this check before Cloud Hypervisor translation prevents invalid
-    /// intent from being hidden by defaults or rejected later as an opaque
-    /// provider error.
+    // run this before converting to a CH config, otherwise bad input either gets
+    // papered over by CH defaults or comes back as some vague CH error
     pub fn validate(&self) -> Result<(), ManifestError> {
         if self.api_version != MANIFEST_VERSION {
             return Err(ManifestError::UnsupportedVersion(self.api_version));
@@ -115,7 +102,7 @@ impl VmManifest {
 pub struct DesiredState {
     pub metadata: Metadata,
     pub compute: Compute,
-    /// The order of this array determines boot device order.
+    /// Boot device order follows this array's order
     #[serde(default)]
     pub storage: Vec<Storage>,
     #[serde(default)]
@@ -130,8 +117,7 @@ pub struct DesiredState {
 }
 
 impl DesiredState {
-    /// Validates relationships between fields that JSON deserialization alone
-    /// cannot express, such as a boot storage attachment needing a writable source.
+    // covers the cross-field checks serde can't express on its own
     fn validate(&self) -> Result<(), ManifestError> {
         if self.metadata.name.trim().is_empty() {
             return Err(ManifestError::EmptyMetadataName);
@@ -150,9 +136,8 @@ impl DesiredState {
         if self.compute.memory_bytes == 0 {
             return Err(ManifestError::NoMemory);
         }
-        // A disk source remains abstract here. URI resolution and volume
-        // attachment belong to storage backends, so the manifest only checks
-        // that the converter has one usable source from which to begin.
+        // the storage backends resolve URIs and volumes later, so all we check
+        // here is that each disk has exactly one source
         let mut storage_ids = std::collections::HashSet::with_capacity(self.storage.len());
         for storage in &self.storage {
             if storage.id.trim().is_empty() {
@@ -189,9 +174,8 @@ impl DesiredState {
                 }
             }
         }
-        // NoCloud treats user-data and meta-data as one instance-data set.
-        // Accepting only half of it would produce a provider configuration that
-        // looks valid but can fail during guest initialization.
+        // NoCloud wants user-data and meta-data together. with only one of them
+        // the config looks fine but the guest can fail during cloud-init
         if let Some(cloud) = &self.cloud_init {
             if cloud.user_data.is_some() != cloud.meta_data.is_some()
                 || (cloud.user_data.is_none() && cloud.meta_data.is_none())
@@ -278,7 +262,7 @@ pub struct Placement {
 pub struct AffinityRule {
     pub strictness: AffinityStrictness,
     pub affinity_type: AffinityType,
-    /// If true, the outcome of the requirements is inverted.
+    /// Invert the result of the requirements (anti-affinity)
     #[serde(default)]
     pub inverse: bool,
     pub requirements: Vec<AffinityRequirement>,
@@ -355,17 +339,14 @@ pub struct Vsock {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ObservedState {
-    /// Odorobo's normalized view of the VM lifecycle.
     pub status: ObservedStatus,
-    /// Node currently hosting the VM, which can differ from desired placement
-    /// while scheduling or migration is in progress.
+    /// Node currently running the VM. Can differ from the desired node during scheduling or migration
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node: Option<String>,
-    /// Optional provider state retained for diagnostics, not reconciliation
-    /// input. Consumers should not depend on this string's provider format.
+    /// Raw Cloud Hypervisor state for debugging. The format isn't stable
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloud_hypervisor_state: Option<String>,
-    /// Actionable failure detail when the observed status is `error`.
+    /// Error message when status is `error`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }

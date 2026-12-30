@@ -16,8 +16,8 @@ mod rbd;
 /// scheme to a local block device or file path that can be mapped to a VM,
 /// and allow them to be released when the VM is stopped.
 ///
-/// For example, a storage backend could resolve `rdb://pool/disk1` to `/run/odorobo/devices/pool/disk1`
-/// and create a symlink to `/dev/rdbN` there, returning that path
+/// For example, a storage backend could resolve `rbd://pool/disk1` to `/run/odorobo/devices/pool/disk1`
+/// and create a symlink to `/dev/rbdN` there, returning that path
 /// when `resolve` is called. When `release` is called, the symlink and the resolved path can be cleaned up.
 ///
 /// This helps orchestrators to deal with storage management, by offloading the responsibility of attaching
@@ -65,10 +65,8 @@ impl StorageDriverTransformer {
             .map(AsRef::as_ref)
     }
 
-    /// Releases storage resources for all URI-backed disks in a VM config.
-    /// Checks both `path` and `id` fields for a URI, since after transforms `path` is the
-    /// resolved device path while `id` holds the original URI.
-    /// Errors are logged as warnings and do not abort the remaining releases.
+    // after transforms `path` is the device and `id` has the original URI, so check both.
+    // failures just get logged so one bad disk doesn't stop the rest from releasing
     pub async fn release_config(&self, config: &VmConfig) {
         let Some(disks) = config.disks.as_ref() else {
             return;

@@ -77,8 +77,7 @@ impl ProvisioningHook for NetworkProvisioningHook {
         Ok(())
     }
 
-    // Only Odorobo-managed `net://` network IDs participate in bridge attach/detach
-    // handling here. Other network devices are left alone.
+    // only net:// devices get attached to the bridge, everything else is left alone
     async fn after_boot(&self, vmid: &str, config: &VmInfo) -> Result<()> {
         let vmid = Ulid::from_string(vmid)
             .map_err(|err| eyre!("invalid vmid {vmid}: {err}"))

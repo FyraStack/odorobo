@@ -1,5 +1,5 @@
-#![allow(unknown_lints)] // Supports Clippy releases before `unused_async_trait_impl` was introduced.
-#![allow(clippy::unused_async_trait_impl)] // Kameo requires async trait methods even when a handler has no await points.
+#![allow(unknown_lints)] // older clippy doesn't know unused_async_trait_impl
+#![allow(clippy::unused_async_trait_impl)] // kameo handlers have to be async even when they never await
 
 pub mod actors;
 mod ch_driver;

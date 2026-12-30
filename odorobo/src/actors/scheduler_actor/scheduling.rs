@@ -1,5 +1,3 @@
-//! Cache-only scheduling policy, capacity accounting, and affinity evaluation.
-
 use std::cmp::Ordering;
 
 use ahash::AHashMap;
@@ -24,10 +22,8 @@ type MetadataTables<'a> = [(
 )];
 
 impl SchedulerActor {
-    /// Returns resources reserved by `Pending` placements, computing them lazily.
-    ///
-    /// Running usage comes from cached agent status; only unconfirmed placements
-    /// are added here to prevent concurrent create requests from overcommitting.
+    // running usage already comes from agent status. this only adds the pending
+    // stuff so back-to-back creates don't overcommit an agent
     pub(super) fn pending_resources(&mut self) -> &AHashMap<ActorId, (u32, u64)> {
         if self.pending_resources_cache.is_none() {
             self.pending_resources_cache = Some(pending_resources_by_agent(
@@ -40,20 +36,11 @@ impl SchedulerActor {
             .expect("pending resources cache was just initialized")
     }
 
-    /// Marks pending-placement resource totals stale after a relevant cache change.
     pub(super) fn invalidate_pending_resources(&mut self) {
         self.pending_resources_cache = None;
     }
 
-    /// Determine the best agent to schedule a specific VM creation request to.
-    ///
-    /// The scheduler first filters agents by capacity and required affinity, then
-    /// ranks preferred-affinity totals before CPU/RAM headroom. Equal scores have
-    /// no deterministic tie-breaker because the agent cache is a hash map.
-    ///
-    /// Scoring performs no network I/O and therefore uses an eventually consistent
-    /// cache. Affinity rules are roughly based on
-    /// <https://kubernetes.io/docs/concepts/scheduling-eviction/assign-pod-node/>.
+    // ties don't break deterministically since the agent cache is a hash map
     pub(super) fn schedule_agent(
         &mut self,
         msg: &CreateVM,
@@ -108,13 +95,7 @@ impl SchedulerActor {
         (best_score, best_agent)
     }
 
-    /// Scores one agent from cached state without performing network I/O.
-    ///
-    /// vCPUs may use 2× overprovisioning; RAM is not overprovisioned. Pending
-    /// placements reserve their requested resources until agent status confirms
-    /// them, while running usage comes directly from the cached agent snapshot.
-    /// Cache-affecting actions must update cache state before a later affinity
-    /// decision depends on them.
+    // vCPUs get 2x overprovisioning, RAM gets none
     fn score_agent(
         &self,
         msg: &CreateVM,
@@ -175,7 +156,7 @@ impl SchedulerActor {
             / agent_max_ram.as_u64() as f32;
         score.general += ram_headroom;
 
-        // Roughly based on <https://kubernetes.io/docs/concepts/scheduling-eviction/assign-pod-node/>.
+        // roughly based on https://kubernetes.io/docs/concepts/scheduling-eviction/assign-pod-node/
         if !msg.config.desired.placement.affinity.is_empty() {
             let affinity_rules = &msg.config.desired.placement.affinity;
             for rule in affinity_rules {
@@ -220,9 +201,7 @@ impl SchedulerActor {
     }
 }
 
-/// Returns whether a request fits within supplied vCPU and RAM limits.
-///
-/// Arguments must already include applicable overprovisioning and pending reservations.
+// the limits passed in need to already include overprovisioning and pending reservations
 pub(super) const fn has_capacity(
     max_vcpus: u32,
     used_vcpus: u32,
@@ -269,9 +248,6 @@ pub(super) fn pending_resources_for_agent(
         .unwrap_or_default()
 }
 
-/// Converts an affinity result into a score contribution or rejection.
-///
-/// Failed required rules reject an agent; unmet preferred rules contribute zero.
 pub(super) fn affinity_delta(strictness: &AffinityStrictness, follows_rule: bool) -> Option<i64> {
     match strictness {
         AffinityStrictness::Required if !follows_rule => None,
@@ -282,12 +258,9 @@ pub(super) fn affinity_delta(strictness: &AffinityStrictness, follows_rule: bool
     }
 }
 
-/// Evaluates a rule against the metadata objects in its selected affinity scope.
-///
-/// Requirements are OR-ed. For a requirement to match, every supplied metadata
-/// object must satisfy it; empty metadata therefore does not match. The `anti`
-/// direction negates the aggregate result, and a rule without requirements is false
-/// before direction is applied.
+// requirements are OR-ed, but each one has to match every metadata object, so
+// empty metadata never matches. a rule with no requirements is false before
+// anti flips it
 pub(super) fn evaluate_affinity_rule(
     metadata_tables: &MetadataTables<'_>,
     rule: &crate::manifest::AffinityRule,
@@ -318,10 +291,8 @@ pub(super) fn evaluate_affinity_rule(
     follows_rule ^ rule.inverse
 }
 
-/// Evaluates one metadata value against a requirement.
-///
-/// Missing keys match only `NotIn`. Numeric `Lt` and `Gt` comparisons require
-/// exactly one parseable numeric requirement value; malformed comparisons are false.
+// a missing key only matches NotIn. Lt and Gt need exactly one value that
+// parses as a number, anything else is just false
 pub(super) fn evaluate_table_value(
     value_option: Option<&String>,
     requirement: &AffinityRequirement,
@@ -354,7 +325,7 @@ pub(super) fn evaluate_table_value(
         }
     }
 }
-/// Lexicographic scheduling score: affinity takes precedence over resource headroom.
+// compared lexicographically so affinity always beats resource headroom
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct AgentScore {
     general: f32,

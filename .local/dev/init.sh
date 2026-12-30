@@ -21,14 +21,13 @@ if [[ -z "$(losetup -f 2>/dev/null)" ]]; then
   exit 1
 fi
 
-# Start Ceph independently: `odorobo` depends on its health check, and starting
-# both at once hides a Ceph bootstrap failure behind Compose's dependency wait.
+# start ceph on its own first. if we start both, a ceph bootstrap failure just
+# looks like compose waiting forever on the odorobo dependency
 "${COMPOSE[@]}" up --build -d ceph
 
 echo "Waiting for Ceph to become healthy..."
 for attempt in {1..60}; do
-  # Inspect the engine directly; the external podman-compose provider's `ps`
-  # command is not a reliable readiness API.
+  # ask the engine directly bc podman-compose's `ps` isn't reliable for this
   container_state=$(timeout 5 "${ENGINE[@]}" inspect --format '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}}' odorobo-ceph 2>/dev/null || true)
   if [[ "$container_state" == running\ healthy* ]]; then
     break

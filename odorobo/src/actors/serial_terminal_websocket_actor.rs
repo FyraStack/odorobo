@@ -1,9 +1,6 @@
 use kameo::prelude::*;
 use stable_eyre::{Report, Result, eyre::eyre};
 
-/// Serial-terminal WebSocket service.
-///
-/// Transport setup is intentionally deferred until the terminal protocol is configured.
 #[derive(RemoteActor)]
 pub struct SerialTerminalWebsocketActor;
 

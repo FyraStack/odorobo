@@ -176,13 +176,14 @@ impl StorageDriver for RbdStorage {
     async fn resolve(&self, uri: &Url) -> Result<PathBuf> {
         let image = RbdImage::try_from(uri)?;
         image.map().await?;
-        // map() uses `--options noudev`: with udev enabled, the rbd CLI waits
-        // for a udev event in its own network namespace, but rbd devices are
-        // created in the host's namespace, so that wait never completes in a
-        // container. The kernel uevent still reaches the host's udevd, so the
-        // stable path appears shortly after the map. Wait up to 10s (100 x
-        // 100ms steps) for it, and fall back to the kernel device name (e.g.
-        // /dev/rbd0) when the host has no ceph udev rule.
+        /* map() uses `--options noudev` bc with udev on, the rbd CLI waits for a
+         * udev event in its own netns. rbd devices get created in the host's netns,
+         * so in a container that wait never finishes.
+         *
+         * the host's udevd still sees the uevent and makes the stable path a bit
+         * later, so wait up to 10s for it and fall back to the kernel name
+         * (eg /dev/rbd0) if the host has no ceph udev rule
+         */
         let udev_path = image.device_path();
         for _ in 0..100 {
             if udev_path.exists() {

@@ -95,9 +95,7 @@ impl VMInstance {
         }
     }
 
-    /// Takes the child process out of this instance, transferring ownership to the caller.
-    /// Useful for watching the process lifecycle externally (e.g. in an actor watcher task).
-    /// After calling this, `destroy()` will skip the child-kill step.
+    // after this, destroy() skips killing the child
     pub const fn take_child_process(&mut self) -> Option<tokio::process::Child> {
         self.child_process.take()
     }
@@ -377,12 +375,8 @@ impl VMInstance {
             .wrap_err(eyre!("Failed to ping VM {}", self.vm_id()))
     }
 
-    /// Spawn a Cloud Hypervisor process and optionally create/boot its VM.
-    ///
-    /// `vm_config` is already translated by the CH manifest boundary. The
-    /// separate `boot` flag preserves the manifest's desired start behavior;
-    /// callers can create a stopped VM without changing its provider config.
-    /// The socket is polled for up to roughly 30 seconds before failing.
+    // boot is separate from vm_config so callers can create a stopped VM.
+    // the socket gets polled for ~30s before we give up
     #[tracing::instrument(skip_all)]
     pub async fn spawn(
         id: &str,

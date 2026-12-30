@@ -40,7 +40,7 @@ codegen-units = 1
 # for any crates using kameo actors on_panic, this would literally break the binary.
 # For specific crates/binaries this might be something we do, but I (caleb) doubt it.
 
-# Keep symbol names in production binaries so panic backtraces remain actionable.
+# keep symbols so panic backtraces are actually readable
 strip = "none"
 
 incremental = false # this is just to get reproducible builds. incremental compiles aren't consistent and can sometimes be broken when combined with optimizations

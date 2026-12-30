@@ -1,9 +1,6 @@
 use kameo::prelude::*;
 use stable_eyre::{Report, Result, eyre::eyre};
 
-/// Storage service actor.
-///
-/// Storage backend setup is intentionally deferred until a backend is configured.
 #[derive(RemoteActor)]
 pub struct StorageActor;
 

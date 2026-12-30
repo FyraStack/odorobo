@@ -1,5 +1,3 @@
-//! Cache maintenance, placement reconciliation, and actor cleanup.
-
 use std::time::{Duration, Instant};
 
 use crate::messages::agent::AgentStatus;
@@ -13,24 +11,20 @@ use crate::manifest::VmManifest;
 
 use super::{CachedVMActor, SchedulerActor, VmLifecycle, VmPlacement};
 
-// Pending creates are given time to appear in an agent status update.
+// gives a pending create time to show up in agent status
 const UNRESOLVED_VM_CACHE_TIMEOUT: Duration = Duration::from_secs(120);
-// Previously observed VMs are expired promptly when repeated status updates omit them.
+// drop a VM we've seen before pretty quickly once status stops listing it
 const UNCONFIRMED_RUNNING_PLACEMENT_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl SchedulerActor {
-    /// Releases excess allocation once an entry list no longer represents migration.
     pub(super) fn shrink_non_migrating_entries<T>(entries: &mut Vec<T>) {
         if entries.len() <= 1 && entries.capacity() >= 4 {
             entries.shrink_to_fit();
         }
     }
 
-    /// Replaces a matching discovered VM entry, fulfills one unresolved placeholder,
-    /// or records an additional entry for a concurrent migration placement.
-    ///
-    /// Matching is ordered by actor ID, then the first `None` placeholder, then
-    /// append. Placement and cache vectors are not positionally correlated.
+    // match by actor id first, then fill the first None placeholder, then append.
+    // index i here has nothing to do with index i in vm_placements
     pub(super) fn update_cached_vm_entry(
         entries: &mut Vec<CachedVMActor>,
         actor_id: ActorId,
@@ -51,12 +45,8 @@ impl SchedulerActor {
         Self::shrink_non_migrating_entries(entries);
     }
 
-    /// Expires pending placements that were never confirmed by agent status.
-    ///
-    /// Pending entries expire after two minutes. The five-second discovery loop
-    /// triggers this maintenance. Expiry removes only the unconfirmed placement:
-    /// the manifest remains scheduler intent, allowing periodic reconciliation to
-    /// dispatch a replacement create request.
+    // pending placements expire after 2 minutes. we only drop the placement and
+    // keep the manifest, so ReconcileVmPlacements will send a new create later
     pub(super) fn cleanup_unresolved_vm_cache(
         placements: &mut AHashMap<Ulid, Vec<VmPlacement>>,
         data_cache: &mut AHashMap<Ulid, Vec<CachedVMActor>>,
@@ -92,17 +82,10 @@ impl SchedulerActor {
                 data_cache.remove(&vmid);
             }
         }
-
-        // Keep manifests and empty placement entries: they represent desired VM
-        // state and are consumed by `ReconcileVmPlacements`.
     }
 
-    /// Returns every VM that could be on an agent, deduplicating each source in
-    /// constant expected time.
-    ///
-    /// The union includes current status, the status-derived index, and desired
-    /// placements to avoid affinity decisions missing in-flight changes. Output is
-    /// observation-first, then hash-map iteration order; callers must not rely on it.
+    // pulls from status, the index, and placements so affinity doesn't miss VMs
+    // that are still in flight. order isn't stable, don't rely on it
     pub(super) fn placement_vm_ids(
         placements: &AHashMap<Ulid, Vec<VmPlacement>>,
         indexed: Option<&AHashSet<Ulid>>,
@@ -138,7 +121,6 @@ impl SchedulerActor {
         vmids
     }
 
-    /// Removes all scheduler state correlated with a VM identifier.
     pub(super) fn remove_vm_state(
         vmid: Ulid,
         manifests: &mut AHashMap<Ulid, VmManifest>,
@@ -150,8 +132,8 @@ impl SchedulerActor {
         data_cache.remove(&vmid);
     }
 
-    /// Removes VM intent and every actor-ID association so reconciliation cannot
-    /// recreate a VM after an explicit stop or delete request.
+    // wipes the actor id mappings too, otherwise reconciliation would bring a
+    // stopped or deleted VM back
     pub(super) fn remove_vm_intent(&mut self, vmid: Ulid) {
         Self::remove_vm_state(
             vmid,
@@ -167,7 +149,6 @@ impl SchedulerActor {
         self.invalidate_pending_resources();
     }
 
-    /// Removes a departed actor from every VM cache entry without altering placement intent.
     pub(super) fn remove_vm_actor(
         actor_id: ActorId,
         data_cache: &mut AHashMap<Ulid, Vec<CachedVMActor>>,
@@ -190,8 +171,7 @@ impl SchedulerActor {
         }
     }
 
-    /// Removes placements assigned to a departed agent while retaining empty
-    /// placement entries as VM intent for periodic reconciliation.
+    // empty placement lists stay around on purpose so reconciliation reschedules them
     pub(super) fn remove_agent_placements(
         agent_id: ActorId,
         reachable_vmids: &AHashSet<Ulid>,
@@ -203,10 +183,8 @@ impl SchedulerActor {
         }
     }
 
-    /// Rolls back optimistic create state only when no VM actor was created.
-    ///
-    /// An actor may exist even if the create request failed or its reply was lost;
-    /// retaining the state in that case lets normal discovery reconcile it.
+    // the actor can still exist if the create errored or the reply got lost.
+    // in that case we leave everything alone and let discovery sort it out
     pub(super) fn rollback_failed_create(
         vmid: Ulid,
         actor_exists: bool,
@@ -226,7 +204,6 @@ impl SchedulerActor {
         }
     }
 
-    /// Aborts polling and removes all cache state owned by a departed agent.
     pub(super) fn cleanup_agent_actor(&mut self, actor_id: ActorId) {
         if let Some(keepalive_task) = self.agent_keepalive_tasks.remove(&actor_id) {
             trace!(?actor_id, "Aborting agent keepalive task");
@@ -250,13 +227,9 @@ impl SchedulerActor {
         Self::remove_agent_placements(actor_id, &reachable_vmids, &mut self.vm_placements);
     }
 
-    /// Aborts VM polling and makes an unrepresented VM placement recoverable.
-    ///
-    /// A VM actor is not associated with a particular migration entry. Therefore
-    /// placements are cleared only when no discovered actor remains for that VM;
-    /// pending destination placements are retained to avoid racing an in-flight
-    /// migration. Empty placement entries retain the manifest's desired intent
-    /// for periodic reconciliation.
+    // VM actors aren't tied to a specific migration entry, so we only clear
+    // placements once no discovered actor is left for the VM. pending ones stay
+    // so we don't race a migration that's still going
     pub(super) fn cleanup_vm_actor(&mut self, actor_id: ActorId) {
         if let Some(keepalive_task) = self.vm_keepalive_tasks.remove(&actor_id) {
             trace!(?actor_id, "Aborting VM keepalive task");
@@ -277,8 +250,7 @@ impl SchedulerActor {
             return;
         }
         if let Some(entries) = self.vm_placements.get_mut(&vmid) {
-            // Agent status may still represent a running VM actor that has not
-            // been discovered yet, so do not remove that placement blindly.
+            // agent status might still list a running VM we just haven't discovered yet
             entries.retain(|entry| {
                 entry.lifecycle == VmLifecycle::Pending
                     || self
@@ -291,11 +263,8 @@ impl SchedulerActor {
         self.invalidate_pending_resources();
     }
 
-    /// Incorporates additions and removals from a status delta into placement observations.
-    ///
-    /// A removal is authoritative for a confirmed (`Running`) placement on this
-    /// agent. Pending placements are retained through their timeout because a
-    /// create can race the next status delta.
+    // a removal drops Running placements right away. pending ones wait out their
+    // timeout because the create can race the next delta
     pub(super) fn reconcile_agent_delta(
         agent_id: ActorId,
         added: &[Ulid],
@@ -332,8 +301,7 @@ impl SchedulerActor {
         }
     }
 
-    /// Reconciles a newly discovered VM manifest against agent snapshots that
-    /// may have arrived before the VM actor was queried.
+    // agent status can show up before we've asked the VM actor for its manifest
     pub(super) fn reconcile_discovered_vm(
         vmid: Ulid,
         agent_vm_index: &AHashMap<ActorId, AHashSet<Ulid>>,
@@ -348,12 +316,9 @@ impl SchedulerActor {
         }
     }
 
-    /// Reconciles scheduler placement observations with a complete agent snapshot.
-    ///
-    /// Known, reported VMs gain or refresh `Running` placements. Unknown VMs are
-    /// ignored because the scheduler has no retained intent for them. An absent
-    /// running placement expires after its confirmation timeout; an absent pending
-    /// placement stays reserved through its pending timeout.
+    // VMs we don't have a manifest for get ignored. missing Running placements
+    // expire after UNCONFIRMED_RUNNING_PLACEMENT_TIMEOUT and missing pending ones
+    // stay reserved until UNRESOLVED_VM_CACHE_TIMEOUT
     pub(super) fn reconcile_agent_placements(
         agent_id: ActorId,
         status: &AgentStatus,

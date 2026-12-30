@@ -1,5 +1,3 @@
-//! Actor lifecycle implementation and public scheduler message handlers.
-
 use std::ops::ControlFlow;
 use std::time::Instant;
 
@@ -26,10 +24,6 @@ async fn find_vm(vmid: Ulid) -> Result<RemoteActorRef<VMActor>, Report> {
         .ok_or_else(|| eyre!("VM not found"))
 }
 
-/// Owns scheduler initialization and cleanup for linked remote actors.
-///
-/// Losing an agent removes its placements. Losing a VM removes only its actor
-/// cache entry unless no discovered actor or placeholder remains for that VM.
 impl Actor for SchedulerActor {
     type Args = ();
     type Error = Report;
@@ -66,7 +60,7 @@ impl Actor for SchedulerActor {
     ) -> Result<ControlFlow<ActorStopReason>, Self::Error> {
         warn!(?id, ?reason, "Linked actor died");
 
-        // check that scheduler actor is still alive.
+        // check that scheduler actor is still alive
         let Some(_) = actor_ref.upgrade() else {
             return Ok(ControlFlow::Break(ActorStopReason::Killed));
         };
@@ -80,11 +74,10 @@ impl Actor for SchedulerActor {
         Ok(ControlFlow::Continue(()))
     }
 }
-/// Optimistically reserves a placement, then forwards VM creation to the chosen agent.
-///
-/// A successful reply confirms agent acceptance, not observed VM execution. A failed
-/// request is rolled back only when discovery cannot find a VM actor, preserving state
-/// for eventual reconciliation when the request result was lost or delayed.
+// we reserve the placement before sending the create. an Ok reply only means
+// the agent took the request, the VM isn't confirmed until it shows up in status.
+// failures only roll back if there's no VM actor, since the reply might've just
+// gotten lost
 impl Message<CreateVM> for SchedulerActor {
     type Reply = Result<CreateVMReply, Report>;
 
@@ -194,7 +187,6 @@ impl Message<SendConsoleInput> for SchedulerActor {
     }
 }
 
-/// Looks up a VM actor, forwards deletion, and removes desired intent.
 impl Message<DeleteVM> for SchedulerActor {
     type Reply = Result<DeleteVMReply, Report>;
 
@@ -211,7 +203,7 @@ impl Message<DeleteVM> for SchedulerActor {
     }
 }
 
-/// Looks up a VM actor, forwards shutdown, and suppresses automatic recreation.
+// drops the manifest too so reconciliation doesn't just start it back up
 impl Message<ShutdownVM> for SchedulerActor {
     type Reply = Result<ShutdownVMReply, Report>;
 
@@ -228,7 +220,6 @@ impl Message<ShutdownVM> for SchedulerActor {
     }
 }
 
-/// Looks up a VM actor and forwards an info request.
 impl Message<GetVMInfo> for SchedulerActor {
     type Reply = Result<GetVMInfoReply, Report>;
 
@@ -248,10 +239,7 @@ impl Message<GetVMInfo> for SchedulerActor {
     }
 }
 
-/// Returns the concatenated VM IDs from cached agent status snapshots.
-///
-/// This is a potentially stale, non-deduplicated observation rather than an
-/// authoritative inventory; it performs neither polling nor direct VM-actor queries.
+// straight from cached agent status, so it can be stale and have duplicates
 impl Message<AgentListVMs> for SchedulerActor {
     type Reply = Result<AgentListVMsReply, Report>;
 
@@ -275,7 +263,6 @@ impl Message<AgentListVMs> for SchedulerActor {
     }
 }
 
-/// Provides scheduler actor liveness only; it does not imply cache freshness or readiness.
 impl Message<Ping> for SchedulerActor {
     type Reply = Pong;
 

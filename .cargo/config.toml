@@ -4,8 +4,7 @@
 [build]
 #rustflags = ["-C", "target-cpu=native"]
 
-# Cross-build aliases. These select compilation targets without changing the
-# host toolchain used to run Cargo on the development machine.
+# cross-build aliases. these only pick the target, your host toolchain stays the same
 [alias]
 build-linux-x86_64 = "build --target x86_64-unknown-linux-gnu"
 build-linux-x86_64-release = "build --release --target x86_64-unknown-linux-gnu"
