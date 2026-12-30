@@ -175,7 +175,7 @@ impl Config {
     }
     #[must_use]
     pub fn get_hostname(&self) -> &str {
-        static HOSTNAME: LazyLock<Option<String>> = LazyLock::new(System::host_name);
+        static HOSTNAME: LazyLock<Option<String>> = LazyLock::new(|| System::host_name().ok());
         (self.hostname.as_deref()).unwrap_or_else(|| HOSTNAME.as_deref().unwrap_or("odorobo"))
     }
     #[must_use]
