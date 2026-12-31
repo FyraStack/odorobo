@@ -125,9 +125,7 @@ impl Message<CreateVM> for SchedulerActor {
         {
             return Err(eyre!("conflicting create request for existing VM ID"));
         }
-        // Cold stop can remove scheduler intent while retaining the OCI owner.
-        // Discover ownership before scheduling: local persistent state must not
-        // silently move to a second agent with a fresh upper.
+        // Cold stop may retain the OCI owner; rediscover before placing.
         if let Some(owner) = RemoteActorRef::<VMActor>::lookup(vm_actor_id(msg.vmid)).await? {
             let info = owner
                 .ask(&GetVMInfo {
@@ -295,8 +293,7 @@ impl Message<DeleteVM> for SchedulerActor {
             if let Some(error) = &reply.error {
                 return Err(eyre!("VM {} deletion failed: {error}", msg.vmid));
             }
-            // Tombstone successful deletion just like shutdown: queued
-            // pre-delete discovery must not recreate removed persistent state.
+            // Tombstone: queued discovery must not resurrect deleted state.
             self.retired_vm_actors.insert(vm.id());
             self.suppress_vm_intent(msg.vmid);
             Ok(reply)
@@ -387,8 +384,6 @@ impl Message<Ping> for SchedulerActor {
     }
 }
 
-/// Fans a repository GC pass out to every known agent. One unreachable node
-/// does not stop the others; each outcome is reported separately.
 impl Message<CollectRepositoryGarbage> for SchedulerActor {
     type Reply = Result<RepositoryGcReply, Report>;
 

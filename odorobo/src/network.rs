@@ -7,7 +7,6 @@ use ipnet::Ipv4Net;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-/// Default TAP MTU for routed networks.
 pub const DEFAULT_MTU: u16 = 1450;
 
 /// Subnet prefix lengths a network accepts: /1 through /30.
@@ -26,9 +25,7 @@ const RESERVED_VNI_RANGE: RangeInclusive<u32> = 253..=255;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum NetworkProvider {
-    /// One VRF per network; the gateway lives on every VM TAP, no bridging.
-    /// Routed networks are cluster-wide: the manager assigns a VNI and agents
-    /// announce the network over EVPN.
+    /// Cluster-wide: one VRF per network, announced via EVPN.
     Routed,
     /// One VRF on this node only; no VXLAN, no EVPN, never synced.
     NodeVrf,
@@ -36,17 +33,13 @@ pub enum NetworkProvider {
     Bridged,
 }
 
-/// DHCP pool served by dnsmasq for a bridged network.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DhcpPool {
-    /// First address handed out.
     #[schemars(with = "String")]
     pub start: Ipv4Addr,
-    /// Last address handed out.
     #[schemars(with = "String")]
     pub end: Ipv4Addr,
-    /// dnsmasq lease time, for example `12h`.
     #[serde(default = "default_lease_time")]
     pub lease_time: String,
 }
@@ -67,7 +60,6 @@ pub struct Network {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<String>")]
     pub gateway: Option<Ipv4Addr>,
-    /// Realization mode.
     pub provider: NetworkProvider,
     /// TAP MTU; routed networks default to [`DEFAULT_MTU`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -92,31 +84,26 @@ pub struct NetworkState {
     pub vni: u32,
 }
 
-/// Usable VXLAN network identifiers, excluding the reserved values.
 pub(crate) fn vni_valid(vni: u32) -> bool {
     VNI_RANGE.contains(&vni) && !RESERVED_VNI_RANGE.contains(&vni)
 }
 
 impl Network {
-    /// Returns the gateway address served on TAP devices.
     #[must_use]
     pub fn gateway(&self) -> Ipv4Addr {
         self.gateway.unwrap_or_else(|| host_address(self.subnet, 1))
     }
 
-    /// Returns the TAP MTU for this network.
     #[must_use]
     pub fn mtu(&self) -> u16 {
         self.mtu.unwrap_or(DEFAULT_MTU)
     }
 
-    /// Returns the assigned L3 VNI, if any.
     #[must_use]
     pub fn vni(&self) -> Option<u32> {
         self.state.as_ref().map(|state| state.vni)
     }
 
-    /// Compares the desired state, ignoring the runtime state.
     #[must_use]
     pub fn same_desired(&self, other: &Self) -> bool {
         self.id == other.id
@@ -130,8 +117,6 @@ impl Network {
     }
 
     /// Validates the object.
-    ///
-    /// A routed network may still be unassigned; agents require the assignment.
     pub fn validate(&self) -> Result<(), NetworkError> {
         validate_network_id(&self.id)?;
 
@@ -241,7 +226,6 @@ impl Network {
 }
 
 impl DhcpPool {
-    /// True when both pool ends are inside `subnet`.
     fn range_in_subnet(&self, subnet: Ipv4Net) -> bool {
         subnet.contains(&self.start) && subnet.contains(&self.end)
     }
@@ -289,7 +273,6 @@ fn nid_chars_valid(nid: &str) -> bool {
         .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
-/// Validates a network identifier, also used for `net://<id>` manifest URIs.
 pub fn validate_network_id(network_id: &str) -> Result<(), NetworkError> {
     if network_id.is_empty() || network_id.len() > 32 {
         return Err(NetworkError::IdLength {
@@ -304,12 +287,10 @@ pub fn validate_network_id(network_id: &str) -> Result<(), NetworkError> {
     Ok(())
 }
 
-/// Returns the address `offset` hosts past the network address.
 fn host_address(subnet: Ipv4Net, offset: u32) -> Ipv4Addr {
     Ipv4Addr::from(u32::from(subnet.network()).saturating_add(offset))
 }
 
-/// Invalid network object.
 #[derive(Debug, thiserror::Error)]
 pub enum NetworkError {
     #[error("network id {id:?} must be 1 to 32 characters")]

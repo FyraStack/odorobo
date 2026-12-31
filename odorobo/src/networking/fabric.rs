@@ -1,5 +1,3 @@
-//! EVPN fabric membership and actor-owned FRR running-configuration reconciliation.
-
 use std::collections::BTreeSet;
 use std::net::Ipv4Addr;
 use std::time::Duration;
@@ -13,7 +11,6 @@ use crate::messages::network::VtepInfo;
 
 const VM_ROUTES: &str = "odorobo-vm-routes";
 const PEER_GROUP: &str = "fabric";
-/// This group and its explicit member configuration are reserved for odorobo.
 const MESH_PEER_GROUP: &str = "odorobo-mesh";
 const MISSING_BGP_INSTANCE: &str = "Can't find BGP instance";
 const VTYSH_TIMEOUT: Duration = Duration::from_secs(30);

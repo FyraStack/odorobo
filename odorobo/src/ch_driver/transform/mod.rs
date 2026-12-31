@@ -27,7 +27,6 @@ impl TransformChain {
         Self(vec![])
     }
 
-    /// The standard transforms, with the guest console chosen by the caller.
     pub fn with_console(console: ConsoleTransform) -> Self {
         Self::new()
             .add(storage::StorageDriverTransformer::default())

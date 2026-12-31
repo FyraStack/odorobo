@@ -40,7 +40,7 @@ pub fn to_vm_config(manifest: &VmManifest) -> Result<VmConfig> {
         .iter()
         .map(|network| NetConfig {
             id: Some(format!("net://{}", network.id)),
-            mac: network.mac_address.clone(),
+            mac: Some(network.mac(manifest.id)),
             ..Default::default()
         })
         .collect::<Vec<_>>();
@@ -59,14 +59,7 @@ pub fn to_vm_config(manifest: &VmManifest) -> Result<VmConfig> {
         ..Default::default()
     });
 
-    // Container rootfs: the agent serves a digest-pinned composefs layer
-    // stack of the OCI image over virtiofs (see containers.rs). The fs device's
-    // socket lives in the VM runtime dir, where containers::mount_rootfs and the
-    // actor's virtiofsd supervisor put it. A second share carries the image's
-    // OCI config document for the guest init. vhost-user requires shared guest
-    // memory, so rootfs VMs always boot with memory shared=on. Boot defaults
-    // to the tiny microvm kernel + initramfs unless the manifest overrides
-    // them; the init mounts the virtiofs root itself.
+    // virtiofs rootfs needs shared memory; boot defaults to microvm kernel+initramfs.
     let has_rootfs = desired.rootfs.is_some();
     let fs = has_rootfs.then(|| {
         let socket = containers::socket_path_for(&manifest.id.to_string());
@@ -249,7 +242,6 @@ mod tests {
         });
         let config = to_vm_config(&manifest).expect("rootfs manifest converts");
 
-        // one fs device: the share carries the rootfs and the image config
         let fs = config.fs.as_ref().expect("fs device for rootfs");
         assert_eq!(fs.len(), 1);
         assert_eq!(fs[0].tag, "rootfs");
@@ -259,10 +251,8 @@ mod tests {
         );
         assert_eq!(fs[0].num_queues, 1);
 
-        // vhost-user requires shared guest memory
         assert_eq!(config.memory.expect("memory").shared, Some(true));
 
-        // direct kernel boot defaults (tiny microvm kernel + PID 1 initramfs)
         assert_eq!(
             config.payload.kernel.as_deref(),
             Some(super::containers::MICROVM_KERNEL_PATH)
@@ -319,11 +309,21 @@ mod tests {
             mac_address: Some("02:00:00:00:00:01".to_owned()),
             address: None,
             ports: Vec::new(),
+            uplink: false,
+        });
+        manifest.desired.networks.push(crate::manifest::Nic {
+            id: "public".to_owned(),
+            ..Default::default()
         });
         let config = to_vm_config(&manifest).expect("network manifest converts");
-        let network = &config.net.expect("network config")[0];
-        assert_eq!(network.id.as_deref(), Some("net://private"));
-        assert_eq!(network.mac.as_deref(), Some("02:00:00:00:00:01"));
+        let networks = config.net.expect("network config");
+        assert_eq!(networks[0].id.as_deref(), Some("net://private"));
+        assert_eq!(networks[0].mac.as_deref(), Some("02:00:00:00:00:01"));
+        assert_eq!(
+            networks[1].mac,
+            Some(manifest.desired.networks[1].mac(manifest.id)),
+            "a NIC without a requested MAC reaches Cloud Hypervisor with the derived one"
+        );
     }
 
     #[test]

@@ -436,11 +436,8 @@ fn explicit_stop_removes_vm_intent_and_actor_mapping() {
     };
 
     scheduler.suppress_vm_intent(vmid);
-    // Late discovery must not restore runnable intent for an explicitly
-    // stopped owner, including a response already queued before shutdown.
     scheduler.observe_vm_manifest(vmid, test_manifest(1, 1));
     assert!(!scheduler.should_resolve_unplaced_owner(vmid));
-    // Actor-departure cleanup after deletion must not erase the tombstone.
     scheduler.cleanup_vm_actor(vm_actor_id);
     scheduler.observe_vm_manifest(vmid, test_manifest(1, 1));
     assert!(!scheduler.should_resolve_unplaced_owner(vmid));
@@ -449,8 +446,6 @@ fn explicit_stop_removes_vm_intent_and_actor_mapping() {
     assert!(!scheduler.vm_placements.contains_key(&vmid));
     assert!(!scheduler.vm_data_cache.contains_key(&vmid));
     assert!(!scheduler.vm_actorid_ulid_map.contains_key(&vm_actor_id));
-    // Removing intent must not falsify observed agent inventory: OCI cold
-    // shutdown can retain an owner on that agent for restart/delete.
     assert!(scheduler.agent_vm_index[&agent_id].contains(&vmid));
 }
 

@@ -1,14 +1,10 @@
-//! Published ports.
-//!
-//! Manifests express a published port as `<host>:<guest>` with an optional
-//! `/tcp` or `/udp` suffix, matching the container runtimes' shorthand.
+//! Published ports: <host>:<guest>[/udp].
 
 use std::{fmt, net::Ipv4Addr, str::FromStr};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 
-/// Transport protocol of a published port.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PortProtocol {
     #[default]
@@ -32,7 +28,6 @@ impl fmt::Display for PortProtocol {
     }
 }
 
-/// A host port forwarded to a guest port.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct PortMapping {
     pub host: u16,
@@ -127,7 +122,6 @@ impl<'de> Deserialize<'de> for PortMapping {
     }
 }
 
-/// Finds the address leased to `mac_address` in a dnsmasq lease file.
 #[must_use]
 pub fn lease_ip(contents: &str, mac_address: &str) -> Option<Ipv4Addr> {
     contents.lines().find_map(|line| {

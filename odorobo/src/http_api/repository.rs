@@ -1,4 +1,3 @@
-//! Repository maintenance API handlers.
 use crate::{
     actors::http_actor::HTTPActor,
     messages::agent::{CollectRepositoryGarbage, RepositoryGcReply},
@@ -16,12 +15,10 @@ pub fn router() -> ApiRouter<ActorRef<HTTPActor>> {
 
 #[derive(Deserialize, JsonSchema)]
 pub struct CollectGarbageRequest {
-    /// Report what would be removed without deleting anything.
     #[serde(default)]
     pub dry_run: bool,
 }
 
-/// Reclaim composefs repository space on every known node.
 async fn collect_garbage(
     State(state): State<ActorRef<HTTPActor>>,
     Json(request): Json<CollectGarbageRequest>,

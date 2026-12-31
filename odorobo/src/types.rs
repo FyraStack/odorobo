@@ -46,12 +46,10 @@ mod opt_bytesize_as_u64 {
 #[derive(Serialize, Deserialize, Debug, JsonSchema, OperationIo, Default, Clone)]
 pub struct VmId(#[schemars(with = "String")] pub Ulid);
 
-/// Network ID, as defined on the network object
 #[repr(transparent)]
 #[derive(Serialize, Deserialize, Debug, JsonSchema, OperationIo, Default, Clone)]
 pub struct NetworkId(pub String);
 
-/// Request body for creating a network object
 #[derive(Serialize, Deserialize, Debug, JsonSchema, OperationIo, Clone)]
 pub struct CreateNetworkRequest {
     pub network: Network,

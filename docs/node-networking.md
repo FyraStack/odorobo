@@ -123,6 +123,7 @@ networks only. Its VRF device is `vrfdefault` (the id is always `default`).
 | `network.dhcp_config` | optional dnsmasq pool on that bridge; needs `network_mode` |
 | `network.evpn.underlay` | the fabric's underlay CIDR; the node's one local address inside it becomes its VTEP. Without `evpn`, routed networks stay node-local VRFs with no VXLAN devices |
 | `network.evpn.asn` | BGP autonomous system of the fabric, default `65000`. Every node uses the same value |
+| `network.uplink` | optional; the node's public segment for guest addresses: `interface`, `pool`, `gateway`, optional `mtu`. The interface moves into `vrfpublic` (table `33554433`), stays unnumbered, and proxy ARP serves the pool. Without it a NIC with `uplink: true` is rejected, and nothing is announced |
 
 The whole file can be the same on every node; the VTEP comes from each node's own interfaces.
 
@@ -250,8 +251,15 @@ interfaces and an FRR VRF on every agent.
 ## Synchronization recovery
 
 The manager retries unacknowledged updates every five seconds. A successful node reply stops that
-revision's retries; a restarted network actor gets fresh acknowledgement state. Updates carry the
-manager lifetime and operation revision, and the node rejects conflicting or stale work.
+revision's retries, even when it arrives after a newer retry attempt has started; a restarted network
+actor gets fresh acknowledgement state. Updates carry the manager lifetime and operation revision,
+and the node rejects conflicting or stale work. A rejected update changes nothing on the node.
+
+A node follows the last manager lifetime it accepted an update from. Once a new manager (for
+example after a manager restart) reaches it, the node refuses every later update from the previous
+one, so delayed retries from a dead manager cannot undo the new manager's networks. A second live
+manager would see its updates refused with `the manager that sent this update has been replaced`.
+The node forgets which managers it has replaced when its agent restarts.
 
 A failed create schedules cleanup of any partial realization. A failed delete restores the retained
 network on nodes that already removed it. Cleanup keeps the old network metadata and current VNI

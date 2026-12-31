@@ -1,5 +1,4 @@
-//! Per-VM rootfs assembly: mounting the imported composefs image read-only,
-//! read-only scratch tmpfs mounts, and teardown.
+//! Per-VM rootfs mounts and teardown.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -28,8 +27,6 @@ use super::{
 };
 use crate::manifest::{Rootfs, RootfsMode};
 
-/// Host-only directory under a VM's runtime dir holding the OCI config
-/// document as a lower layer of the root overlay.
 const CONFIG_DIR: &str = "config";
 
 async fn create_private_dir(path: &Path) -> Result<()> {
@@ -61,11 +58,8 @@ pub(super) async fn is_mountpoint(path: &Path) -> Result<bool> {
     }
 }
 
-/// Idempotence is essential: teardown may have succeeded only partially on
-/// its previous attempt. Never treat an already-detached mount as a failure.
+/// Idempotent: partial teardown may be retried.
 pub(super) async fn unmount_path(path: &Path) -> Result<()> {
-    // An acquisition may outlive a cancelled caller; observe its completion
-    // before checking whether the target needs detaching.
     {
         let _barrier = TOOL_OPERATIONS.lock().await;
     }
@@ -82,9 +76,6 @@ pub(super) async fn unmount_layer_mounts(mounts: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
-/// Prepare a digest-addressed composefs mount for each OCI layer, then expose
-/// their OCI-ordered `OverlayFS` stack as the VM root. No flattened image copy is
-/// retained; only per-layer stores and per-reference OCI layouts are cached.
 #[cfg(test)]
 pub(super) async fn mount_rootfs(vmid: &str, rootfs: &Rootfs) -> Result<PreparedRootfs> {
     let pin = pinned_image_digest(vmid, rootfs).await?;
@@ -101,33 +92,25 @@ pub(super) async fn mount_rootfs(vmid: &str, rootfs: &Rootfs) -> Result<Prepared
     }
 }
 
-/// An OCI image imported into the node-local composefs repository, ready to
-/// mount for any VM.
 #[derive(Debug)]
 pub struct PreparedImage {
     digest: String,
     image: Sha256HashValue,
     config: Vec<u8>,
-    /// Held until the image is mounted: repository GC waits on it, so a fresh
-    /// import cannot be collected before its first mount.
+    /// Held to first mount; blocks GC of a fresh import.
     _write_guard: OwnedMutexGuard<()>,
 }
 
 impl PreparedImage {
-    /// Raw OCI image config document, delivered to the guest init.
     pub fn config(&self) -> &[u8] {
         &self.config
     }
 
-    /// OCI manifest digest the image was imported under.
     pub fn digest(&self) -> &str {
         &self.digest
     }
 }
 
-/// Import the image into the shared composefs repository. Holds no per-VM
-/// state, so it can run off the VM actor. `pinned_manifest` fetches that digest
-/// instead of resolving the tag again.
 pub async fn prepare_image(
     rootfs: &Rootfs,
     pinned_manifest: Option<&str>,
@@ -147,8 +130,6 @@ pub async fn prepare_image(
     })
 }
 
-/// Manifest digest an existing persistent state pinned, read before the tag is
-/// resolved. `None` for non-persistent roots or when no readable state exists.
 pub async fn pinned_image_digest(vmid: &str, rootfs: &Rootfs) -> Result<Option<String>> {
     if rootfs.mode != RootfsMode::Persistent {
         return Ok(None);
@@ -156,8 +137,6 @@ pub async fn pinned_image_digest(vmid: &str, rootfs: &Rootfs) -> Result<Option<S
     super::persistent::pinned_manifest_digest(vmid).await
 }
 
-/// Publish acquired resources to a lifecycle owner before the first mount.
-/// A failed startup retains this inventory for an explicit teardown retry.
 pub async fn mount_rootfs_owned(
     vmid: &str,
     rootfs: &Rootfs,
@@ -186,8 +165,6 @@ pub async fn mount_rootfs_owned(
     Ok(())
 }
 
-/// Create the per-VM directories and publish the teardown inventory before
-/// anything below can fail half-way.
 async fn claim_rootfs(
     vmid: &str,
     rootfs: &Rootfs,
@@ -222,8 +199,6 @@ async fn claim_rootfs(
     Ok((runtime_dir, root_mount))
 }
 
-/// Record the RBD volume and its state mount before attaching; failed
-/// formatting, metadata validation or unmapping must stay reachable for cleanup.
 async fn record_rbd_inventory(
     vmid: &str,
     rootfs: &Rootfs,
@@ -243,8 +218,6 @@ async fn record_rbd_inventory(
     Ok(())
 }
 
-/// Compose the guest config document and return the directory serving it as
-/// the root's second lower layer.
 async fn write_guest_config(
     vmid: &str,
     image: &PreparedImage,
@@ -252,13 +225,11 @@ async fn write_guest_config(
     network: &[GuestNicOptions],
     runtime_dir: &Path,
 ) -> Result<PathBuf> {
-    // The image carries no config document of its own, so the OCI config is a
-    // second lower layer; a read-only VM then needs no writable layer at all.
+    // Config is a second lower layer; read-only VMs need no writable layer.
     let config_dir = runtime_dir.join(CONFIG_DIR);
     create_private_dir(&config_dir).await?;
     let launch = GuestLaunchOptions {
         stdin: rootfs.stdin,
-        // An ephemeral root's writable layer is a guest tmpfs the init mounts.
         ephemeral_upper_bytes: (rootfs.mode == RootfsMode::Ephemeral)
             .then(|| policy().ephemeral_upper.as_u64()),
         entrypoint: rootfs.entrypoint.clone(),
@@ -295,8 +266,6 @@ async fn mount_layers(
     Ok(())
 }
 
-/// Attach the read-only scratch tmpfs. Targets are recorded before mounting
-/// so a failed rollback can be retried through the owner.
 async fn mount_scratch(
     rootfs: &Rootfs,
     root_mount: &Path,
@@ -312,8 +281,6 @@ async fn mount_scratch(
     Ok(())
 }
 
-/// Tear down mounts in dependency order. Persistent upper data is never
-/// removed here; RBD is unmounted and unmapped only after the overlay stops.
 pub async fn unmount_rootfs(prepared: &PreparedRootfs) -> Result<()> {
     unmount_scratch_mounts(&prepared.scratch_mounts).await?;
     unmount_path(&prepared.mount).await?;
@@ -325,9 +292,7 @@ pub async fn unmount_rootfs(prepared: &PreparedRootfs) -> Result<()> {
     Ok(())
 }
 
-/// Resolve the three scratch locations before mounting any tmpfs. The image is
-/// untrusted: a symlinked `/tmp`, `/run` or `/var/tmp` would make the mount
-/// resolve outside the image, so every component must be a real directory.
+/// Reject symlinked scratch paths: the image is untrusted.
 fn validate_scratch_targets(root: &Path) -> Result<Vec<(PathBuf, String)>> {
     let paths = [
         (
@@ -385,14 +350,11 @@ async fn unmount_scratch_mounts(mounts: &[PathBuf]) -> Result<()> {
         .wrap_err("scratch unmount failed")
 }
 
-/// Read-only root supports only bounded volatile scratch: /tmp, /run, /var/tmp.
-/// Sizes are node policy via `ODOROBO_ROOTFS_{TMP,RUN,VARTMP}_SIZE` (M/G).
 async fn mount_readonly_scratch(
     root: &Path,
     targets: &[(PathBuf, String)],
 ) -> Result<Vec<PathBuf>> {
-    // Private propagation prevents nested per-VM tmpfs mounts escaping through
-    // shared host mount trees or appearing in another VM's mount view.
+    // MS_PRIVATE: keep per-VM mounts out of the host mount tree.
     Tool::ORDERED
         .run("mount", ["--make-rprivate".to_owned()], &[root])
         .await?;
@@ -446,7 +408,6 @@ mod tests {
         .await
     }
 
-    /// Spawn a process holding `dir` busy so it cannot be unmounted.
     fn hold_busy(dir: &Path) -> tokio::process::Child {
         Command::new("sleep")
             .arg("100")
@@ -575,9 +536,6 @@ mod tests {
             persistent,
         ] = std::array::from_fn(|_| ulid::Ulid::generate().to_string());
 
-        // An ephemeral root is served read-only: the writable layer is the
-        // guest init's tmpfs, so the host side rejects writes and keeps no
-        // per-VM upper.
         let a = mount_image(&ephemeral_a, &image, RootfsMode::Ephemeral)
             .await
             .unwrap();
@@ -645,8 +603,6 @@ mod tests {
         drop(ro_a);
         drop(ro_b);
 
-        // A late missing scratch path must fail without leaving a /tmp
-        // tmpfs or the root mount behind.
         let incomplete = OciFixture {
             fill: b'z',
             include_run: false,

@@ -417,10 +417,7 @@ impl Message<ReconcileVmPlacements> for SchedulerActor {
 }
 
 impl SchedulerActor {
-    /// Recreates a VM that has no placement and no live owner.
-    ///
-    /// Discovery can precede agent inventory. Known/discoverable owners must never
-    /// be replaced just for lacking placement observations.
+    /// Never replace a discoverable owner lacking placement.
     async fn recreate_unplaced_vm(&mut self, vmid: Ulid, config: VmManifest) {
         if !self.should_resolve_unplaced_owner(vmid) {
             return;

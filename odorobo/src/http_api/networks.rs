@@ -1,4 +1,3 @@
-//! Network object API handlers.
 use crate::messages::network::{CreateNetwork, DeleteNetwork, GetNetwork, ListNetworks};
 use crate::{
     actors::http_actor::HTTPActor,
@@ -31,11 +30,6 @@ async fn list_networks(
     Ok(Json(reply))
 }
 
-/// Create a network object
-///
-/// Creates the network on every known agent. A network with the same ID must
-/// not exist yet. The registry is in-memory, so objects do not survive a
-/// manager restart.
 async fn create_network(
     State(state): State<ActorRef<HTTPActor>>,
     Json(request): Json<CreateNetworkRequest>,
@@ -54,7 +48,6 @@ async fn create_network(
     Ok(Json(network))
 }
 
-/// Get a network object
 async fn network_info(
     State(state): State<ActorRef<HTTPActor>>,
     Path(NetworkId(id)): Path<NetworkId>,
@@ -67,9 +60,7 @@ async fn network_info(
     Ok(Json(network))
 }
 
-/// Delete a network object
-///
-/// Fails while any VM still has a NIC on the network.
+/// Fails while any VM has a NIC on the network.
 async fn delete_network(
     State(state): State<ActorRef<HTTPActor>>,
     Path(NetworkId(id)): Path<NetworkId>,

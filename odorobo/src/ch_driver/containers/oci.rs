@@ -1,5 +1,4 @@
-//! Image reference handling, platform selection, and digest/size preflight
-//! before an image is imported into the composefs repository.
+//! Image refs, platform selection, size preflight.
 
 use std::time::Duration;
 
@@ -13,8 +12,7 @@ use tokio::process::Command;
 use super::process::{Tool, set_child_file_size_limit};
 use super::{RemovePathOnDrop, to_hex};
 
-/// Accepts bare docker refs and `docker://`. Host-local transports read
-/// node paths or images as root, so they are honoured only when `allow_local`.
+/// Local transports are root-equivalent; honor only if allowed.
 pub(super) fn normalize_image_ref(image_ref: &str, allow_local: bool) -> Result<String> {
     const LOCAL_TRANSPORTS: [&str; 6] = [
         "oci:",
@@ -124,9 +122,6 @@ pub(super) fn normalized_arch(arch: &str) -> &str {
     }
 }
 
-/// Resolve the runnable manifest for this node's architecture and enforce the
-/// compressed-size cap before anything is pulled. The returned reference is
-/// digest-pinned, so the import fetches exactly the manifest accepted here.
 pub(super) async fn preflight_compressed_size(
     image_ref: &str,
     normalized: &str,

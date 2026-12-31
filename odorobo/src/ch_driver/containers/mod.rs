@@ -1,17 +1,4 @@
-//! OCI container microVM roots served over virtiofs. All OCI, composefs,
-//! `OverlayFS`, fs-verity, and persistence preparation happens on the host; the
-//! guest sees an ordinary virtiofs root and does not need composefs support.
-//!
-//! Images are imported into a node-local composefs repository (see [`repo`]),
-//! which unpacks every layer into content-addressed fs-verity objects and links
-//! the image config to one EROFS metadata object. Each VM mounts that object
-//! read-only through the kernel overlay and actor-supervised virtiofsd exports
-//! it; an ephemeral VM's writable layer is a tmpfs the guest init layers on top.
-//! Imports are digest-pinned:
-//! the mount verifies the image object against the fs-verity id recorded at
-//! import time, and the first pull of a tag is what a later tag repull compares
-//! against. The repository must live on an fs-verity-capable filesystem (ext4,
-//! btrfs, erofs) for verified mounts; otherwise imports mount unverified.
+//! OCI roots via composefs + virtiofsd; all preparation on the host.
 
 mod limits;
 mod mount;
@@ -42,42 +29,27 @@ use stable_eyre::{
 use crate::config::Config;
 use crate::manifest::RootfsMode;
 
-/// Parse and install the node-wide rootfs policy from the agent config.
 pub fn install_limits(config: &Config) -> Result<()> {
     limits::install(limits::RootfsLimits::from_config(config)?)
 }
 
-/// virtiofs mount tag the guest root is served under.
 pub const ROOTFS_TAG: &str = "rootfs";
 
-/// File the host writes into a VM's writable rootfs layer; the guest init
-/// reads the image's OCI config document from it.
 pub const CONFIG_FILE_NAME: &str = ".odorobo-config.json";
 
-/// Guest root mount point, also the directory served by the rootfs virtiofsd.
 pub fn rootfs_mount_path_for(vmid: &str) -> PathBuf {
     crate::ch_driver::VMInstance::runtime_dir_for(vmid).join(ROOTFS_TAG)
 }
 
-/// The tiny custom microvm kernel built by
-/// `scripts/build-microvm-kernel.sh` (issue #112 buildconfig).
 pub const MICROVM_KERNEL_PATH: &str = "/var/lib/odorobo/microvm/vmlinux";
 
-/// PID 1 initramfs packed by `just --justfile odorobo-init/justfile`.
 pub const MICROVM_INITRAMFS_PATH: &str = "/var/lib/odorobo/microvm/initramfs.cpio.gz";
 
-/// Direct-kernel-boot cmdline for a composefs/virtiofs root. The guest init
-/// from [`MICROVM_INITRAMFS_PATH`] mounts the virtiofs root itself, so the
-/// kernel gets no `root=`; the init then execs the image's process config.
-/// console=ttyS0 (the 16550 UART) because the driver's `ConsoleTransform`
-/// sockets it; the virtio console carries only the workload's stdio, which the
-/// init attaches to `/dev/hvc0`.
+/// No root=: guest init mounts virtiofs itself; ttyS0 is the serial console.
 pub const DEFAULT_ROOTFS_CMDLINE: &str = "console=ttyS0";
 
 const PERSISTENT_ROOTFS_ROOT: &str = "/var/lib/odorobo/persistent-rootfs";
 
-/// Remove temporary external-tool artifacts even if their async operation is
-/// cancelled. Large directory cleanup is moved to Tokio's blocking pool.
 struct RemovePathOnDrop(Option<PathBuf>);
 
 impl RemovePathOnDrop {
@@ -105,48 +77,29 @@ impl Drop for RemovePathOnDrop {
     }
 }
 
-/// A rootfs made ready for a specific VM.
 #[derive(Debug)]
 pub struct PreparedRootfs {
-    /// OCI manifest digest identifying the immutable base.
     pub digest: String,
-    /// This VM's mount point of the rootfs (virtiofsd shared-dir).
     pub mount: PathBuf,
-    /// Per-VM overlayfs upper directory for a persistent root.
     pub upper: Option<PathBuf>,
-    /// Per-VM overlayfs work directory for a persistent root.
     pub work: Option<PathBuf>,
-    /// Persistent backend mount directory; populated only for RBD state.
     persistent_state_mount: Option<PathBuf>,
-    /// RBD image identity for explicit deletion.
     rbd_image: Option<String>,
-    /// Node-local flock prevents duplicate actor instances for this VM id.
     _state_lock: Arc<std::fs::File>,
-    /// Persistence policy controls cleanup and writable scratch behavior.
     pub mode: RootfsMode,
-    /// Host tmpfs mounts used for the bounded read-only-mode scratch paths.
     scratch_mounts: Vec<PathBuf>,
 }
 
-/// Launch options odorobo adds next to the image's own OCI config.
 #[derive(Debug, Default)]
 pub(super) struct GuestLaunchOptions {
-    /// Attach the workload's stdin to the workload console.
     pub stdin: bool,
-    /// Bytes of guest-side tmpfs holding an ephemeral root's writable layer;
-    /// `None` makes the image share the root itself.
     pub ephemeral_upper_bytes: Option<u64>,
-    /// Replace the image's entrypoint; an empty list clears it.
     pub entrypoint: Option<Vec<String>>,
-    /// Replace the image's command; an empty list clears it.
     pub cmd: Option<Vec<String>>,
-    /// Static NIC configuration the guest init applies itself.
     pub network: Vec<GuestNicOptions>,
-    /// UTS hostname the guest init sets before starting the workload.
     pub hostname: Option<String>,
 }
 
-/// One NIC's static configuration, matched in the guest by MAC address.
 #[derive(Debug, Clone)]
 pub struct GuestNicOptions {
     pub mac_address: String,
@@ -156,8 +109,6 @@ pub struct GuestNicOptions {
     pub mtu: Option<u16>,
 }
 
-/// The guest-visible config document: the image's OCI config plus the launch
-/// options odorobo adds. An image without options keeps its bytes verbatim.
 pub(super) fn guest_config_document(
     config: &[u8],
     options: &GuestLaunchOptions,
@@ -196,8 +147,6 @@ pub(super) fn guest_config_document(
     if options.stdin {
         odorobo.insert("stdin".to_owned(), serde_json::Value::Bool(true));
     }
-    // Only an ephemeral root needs guest action: the init builds the writable
-    // overlay layer itself, sized by node policy.
     if let Some(bytes) = options.ephemeral_upper_bytes {
         odorobo.insert(
             "rootfs".to_owned(),

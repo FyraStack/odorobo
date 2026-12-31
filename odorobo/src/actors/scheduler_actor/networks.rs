@@ -1,8 +1,4 @@
-//! Manager-side network object registry and its message handlers.
-//!
-//! The registry is ephemeral process memory, mirroring how VM intent is held
-//! by the scheduler today: agents are told the desired state, and the manager
-//! keeps the authoritative view for the lifetime of the process.
+//! Manager-side network registry (in-memory).
 
 use ahash::AHashSet;
 use kameo::prelude::*;
@@ -25,14 +21,12 @@ const VNI_POOL_SIZE: u32 = VNI_RANGE
     .saturating_sub(*VNI_RANGE.start())
     .saturating_add(1);
 
-/// VNIs used by the existing PVE SDN fabric.
 const PVE_VNI_RANGE: RangeInclusive<u32> = 10_001..=11_002;
 
 fn vni_allocatable(vni: u32) -> bool {
     vni_valid(vni) && !PVE_VNI_RANGE.contains(&vni)
 }
 
-/// Hashes the network ID, then probes for a usable free VNI with wraparound.
 fn assign_vni(id: &str, taken: impl Fn(u32) -> bool) -> Option<u32> {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     id.hash(&mut hasher);
@@ -50,7 +44,6 @@ fn assign_vni(id: &str, taken: impl Fn(u32) -> bool) -> Option<u32> {
         .find(|&vni| vni_allocatable(vni) && !taken(vni))
 }
 
-/// Fails with the nodes that still lack a network actor, if any.
 fn require_network_actors(scheduler: &SchedulerActor) -> Result<(), String> {
     let missing: Vec<String> = scheduler
         .agent_data_cache
@@ -62,7 +55,6 @@ fn require_network_actors(scheduler: &SchedulerActor) -> Result<(), String> {
     if error.is_empty() { Ok(()) } else { Err(error) }
 }
 
-/// Creates a network and applies it to every known agent.
 impl Message<CreateNetwork> for SchedulerActor {
     type Reply = CreateNetworkReply;
 
@@ -86,11 +78,6 @@ impl Message<CreateNetwork> for SchedulerActor {
 }
 
 impl SchedulerActor {
-    /// Registers a network and applies it to every known agent.
-    ///
-    /// Runtime state is the manager's, never input; the registry is only updated
-    /// once every node accepted the object, so a partial failure leaves the
-    /// manager unchanged and reports the failing nodes.
     #[tracing::instrument(level = "debug", skip(self), fields(network = %network.id))]
     async fn create_network(
         &mut self,
@@ -122,7 +109,6 @@ impl SchedulerActor {
         Ok(network)
     }
 
-    /// Rejects a create that cannot be applied as requested.
     fn admit_network(&self, network: &Network) -> Result<(), String> {
         network.validate().map_err(|error| error.to_string())?;
         if network.provider == NetworkProvider::NodeVrf {
@@ -143,7 +129,6 @@ impl SchedulerActor {
         require_network_actors(self)
     }
 
-    /// Reserves a VNI for a new routed network.
     fn assign_network_vni(&self, id: &str) -> Result<u32, String> {
         let taken: AHashSet<u32> = self
             .networks
@@ -160,7 +145,6 @@ impl SchedulerActor {
         })
     }
 
-    /// Applies a network removal to every known agent before dropping the entry.
     #[tracing::instrument(level = "debug", skip(self), fields(network = %id))]
     async fn delete_network(&mut self, id: String, manager_id: ActorId) -> Result<(), String> {
         let network = self
@@ -187,7 +171,6 @@ impl SchedulerActor {
     }
 }
 
-/// Deletes a network, refusing while an agent still has NICs on it.
 impl Message<DeleteNetwork> for SchedulerActor {
     type Reply = DeleteNetworkReply;
 

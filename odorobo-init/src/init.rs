@@ -1,5 +1,3 @@
-//! PID 1 behaviour: mount the image, start the workload, supervise the VM.
-
 use std::convert::Infallible;
 use std::ffi::{CStr, CString};
 use std::fmt;
@@ -16,18 +14,14 @@ use tracing::{error, info, warn};
 
 const ROOTFS_TAG: &CStr = c"rootfs";
 const ROOT_MOUNT: &str = "/newroot";
-/// Guest-private tmpfs holding an ephemeral root's writable overlay layer.
 const UPPER_MOUNT: &str = "/upper";
 const UPPER_DIR: &str = "/upper/rootfs.upper";
 const WORK_DIR: &str = "/upper/rootfs.work";
-/// Merged root of an ephemeral VM: the image share plus the tmpfs upper.
 const OVERLAY_MOUNT: &str = "/overlay";
-/// The host writes the image's OCI config into the rootfs's writable layer.
 const CONFIG_FILE: &str = "/newroot/.odorobo-config.json";
 const MAX_CONFIG_BYTES: usize = 1 << 20;
 const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
-/// Used when the image has neither an entrypoint nor a command.
 const FALLBACK_INIT: [&str; 4] = ["/sbin/init", "/etc/init", "/bin/init", "/bin/sh"];
 
 const HANDLED_SIGNALS: [libc::c_int; 5] = [
@@ -38,14 +32,10 @@ const HANDLED_SIGNALS: [libc::c_int; 5] = [
     libc::SIGHUP,
 ];
 
-/// How long a forwarded termination signal may take before the workload is
-/// killed with SIGKILL.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 
-/// Write end of the self-pipe the signal handler reports through.
 static SIGNAL_FD: AtomicI32 = AtomicI32::new(-1);
 
-/// Write init logs to the serial console through the current stderr.
 fn init_logging() {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
@@ -56,8 +46,6 @@ fn init_logging() {
         .init();
 }
 
-/// Runs as PID 1 and never returns on success: the VM is powered off when the
-/// workload exits.
 pub fn run() -> ExitCode {
     init_logging();
     // SAFETY: getpid takes no arguments and cannot fail.
@@ -76,8 +64,6 @@ pub fn run() -> ExitCode {
     }
 }
 
-/// The initramfs has no console node; the kernel may have booted with closed
-/// stdio. Create the node and take over the console before anything can fail.
 fn restore_console() {
     fs::create_dir_all("/dev").ok();
     // SAFETY: mknod takes a fixed path and a plain device number.
@@ -109,8 +95,6 @@ fn restore_console() {
 fn run_pid1() -> io::Result<i32> {
     mount_early_filesystems()?;
     if kernel_console_is_virtio() {
-        // Nothing else will: the virtio console never saw the records the
-        // kernel printed before it registered.
         dump_kernel_log();
     }
     let workload = mount_image()?;
@@ -131,10 +115,7 @@ fn run_pid1() -> io::Result<i32> {
     let read_fd = signal_pipe()?;
     install_signal_handlers()?;
 
-    // The workload runs as PID 1 in its own PID namespace, so images that ship
-    // an init (systemd, s6, tini) find the environment they expect. This process
-    // stays the global PID 1 and keeps reaping, signaling and powering off.
-    // SAFETY: unshare takes plain flags and the process is single-threaded.
+    // Workload gets its own PID namespace; SAFETY: single-threaded, plain flags.
     if unsafe { libc::unshare(libc::CLONE_NEWPID) } < 0 {
         return Err(with_context(
             io::Error::last_os_error(),
@@ -147,10 +128,7 @@ fn run_pid1() -> io::Result<i32> {
     match child {
         0 => child_main(&workload),
         pid if pid > 0 => {
-            // A child that takes the workload console becomes a session leader
-            // for its own controlling terminal and must not be pre-set as a
-            // process group leader; otherwise whichever side wins closes the
-            // race here.
+            // Session-leader child must not be preset as process-group leader (race).
             if !workload_uses_virtio_console() {
                 // SAFETY: pid is a live child.
                 unsafe { libc::setpgid(pid, pid) };
@@ -168,27 +146,20 @@ fn run_pid1() -> io::Result<i32> {
     }
 }
 
-/// The kernel command line, empty when it cannot be read.
 fn kernel_cmdline() -> String {
     fs::read_to_string("/proc/cmdline").unwrap_or_default()
 }
 
-/// Whether the kernel's console is the virtio console (`console=hvc0`).
 fn kernel_console_is_virtio() -> bool {
     kernel_cmdline()
         .split_ascii_whitespace()
         .any(|argument| argument == "console=hvc0")
 }
 
-/// The workload's stdio rides the virtio console whenever the kernel console is
-/// not on it: the split layout keeps kernel and init logs on the serial port.
 fn workload_uses_virtio_console() -> bool {
     !kernel_console_is_virtio()
 }
 
-/// Give the workload the virtio console as its stdout/stderr and, when asked,
-/// as its stdin, with a controlling terminal so interactive tools and Ctrl-C
-/// work.
 fn attach_workload_console(attach_stdin: bool) {
     // SAFETY: opening a fixed device path read-write.
     let fd = unsafe { libc::open(c"/dev/hvc0".as_ptr(), libc::O_RDWR) };
@@ -225,8 +196,7 @@ fn attach_workload_console(attach_stdin: bool) {
             unsafe { libc::close(libc::STDIN_FILENO) };
         }
     }
-    // SAFETY: the child has no controlling terminal yet, so this either takes
-    // the fresh terminal or fails because the parent set a process group.
+    // SAFETY: child has no controlling terminal yet.
     if unsafe { libc::setsid() } >= 0 {
         // SAFETY: fd is an open tty and the process is now a session leader.
         unsafe { libc::ioctl(fd, libc::TIOCSCTTY, 0) };
@@ -242,10 +212,7 @@ fn attach_workload_console(attach_stdin: bool) {
     }
 }
 
-/// The virtio console registers mid-boot and never receives the records the
-/// kernel printed before that, so print the ring buffer here: with `quiet` in
-/// the cmdline the console then carries the whole boot log in order, ahead of
-/// the init's own lines and the workload.
+/// Print pre-virtio-console kernel log from the ring buffer.
 fn dump_kernel_log() {
     use std::io::Write as _;
 
@@ -273,8 +240,7 @@ fn dump_kernel_log() {
     let Ok(read) = usize::try_from(read) else {
         return;
     };
-    // The ring buffer keeps syslog level prefixes; the console does not print
-    // them, so drop them here to match live output.
+    // Drop syslog prefixes: console output has none.
     let mut text = Vec::with_capacity(read);
     for line in buffer[..read].split_inclusive(|byte| *byte == b'\n') {
         text.extend_from_slice(strip_level_prefix(line));
@@ -323,8 +289,6 @@ fn child_main(workload: &Workload) -> ! {
     }
 }
 
-/// The initramfs `/proc` belongs to the outer PID namespace; the workload needs
-/// one that shows its own processes, with the workload as PID 1.
 fn mount_workload_proc() {
     let mounted = mount_fs(
         Some(c"proc"),
@@ -334,13 +298,11 @@ fn mount_workload_proc() {
         None,
     );
     if let Err(err) = mounted {
-        // A boot without /proc is degraded but still better than not starting
-        // the workload at all.
+        // A boot without /proc is degraded but still better than not starting the workload at all.
         warn!(error = %err, "cannot mount the workload's /proc");
     }
 }
 
-/// Mounts `/proc`, `/sys` and `/dev` before anything can need them.
 fn mount_early_filesystems() -> io::Result<()> {
     for directory in ["/proc", "/sys", "/dev", ROOT_MOUNT] {
         fs::create_dir_all(directory)
@@ -366,8 +328,6 @@ fn mount_early_filesystems() -> io::Result<()> {
     Ok(())
 }
 
-/// Mounts the image, reads the workload config, then makes the image root this
-/// process's root.
 struct Workload {
     process: ImageConfig,
     stdin: bool,
@@ -375,7 +335,6 @@ struct Workload {
     hostname: Option<String>,
 }
 
-/// Sets the UTS hostname the workload and its children see.
 fn set_hostname(name: &str) -> io::Result<()> {
     // SAFETY: the name is a valid byte slice and its length is passed.
     let result = unsafe { libc::sethostname(name.as_ptr().cast(), name.len()) };
@@ -385,7 +344,6 @@ fn set_hostname(name: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// Parses the document's static interface configuration.
 fn interface_configs(document: &ImageConfigDocument) -> io::Result<Vec<net::InterfaceConfig>> {
     document
         .network()
@@ -425,9 +383,7 @@ fn interface_configs(document: &ImageConfigDocument) -> io::Result<Vec<net::Inte
 fn mount_image() -> io::Result<Workload> {
     mount_fs(Some(ROOTFS_TAG), ROOT_MOUNT, Some(c"virtiofs"), 0, None)
         .map_err(|err| with_context(err, format!("mounting the image at {ROOT_MOUNT}")))?;
-    // The config document is part of the image root; read it here, while the
-    // mount is still reachable from the initramfs root. It also carries the
-    // writable-layer contract for an ephemeral root.
+    // Read config now: switch_root makes the share unreachable.
     let document =
         read_config().map_err(|err| with_context(err, format!("reading {CONFIG_FILE}")))?;
     let stdin = document.stdin();
@@ -441,8 +397,6 @@ fn mount_image() -> io::Result<Workload> {
     let hostname = document.hostname().map(str::to_owned);
     let config = document.config;
 
-    // The workload root: the image share itself, or an overlay that keeps the
-    // image read-only and puts every write in this VM's own tmpfs.
     let root = match upper_bytes {
         Some(bytes) => mount_ephemeral_root(bytes)?,
         None => ROOT_MOUNT.to_owned(),
@@ -471,12 +425,10 @@ fn mount_image() -> io::Result<Workload> {
     })
 }
 
-/// Moves an early-boot mount under the image root.
 fn early_mount(root: &str, mount: &str) -> io::Result<()> {
     let target = format!("{root}{mount}");
     if let Err(err) = fs::create_dir_all(&target) {
-        // A read-only image without these mount points cannot receive them;
-        // warn and keep going rather than refusing to boot.
+        // Warn and continue: a read-only image may lack mount points.
         warn!(%target, mount = %mount, %err, "cannot create mount target; skipping the mount");
         return Ok(());
     }
@@ -485,10 +437,7 @@ fn early_mount(root: &str, mount: &str) -> io::Result<()> {
         .map_err(|err| with_context(err, format!("moving {mount} into the image")))
 }
 
-/// Builds the merged root of an ephemeral VM: the image share is the read-only
-/// overlay lower and a size-bounded tmpfs holds the writable upper, so guest
-/// writes are charged to this VM instead of host memory. `redirect_dir=on`
-/// keeps directory renames working against image content.
+/// Ephemeral root: tmpfs upper, image as read-only lower.
 fn mount_ephemeral_root(upper_bytes: u64) -> io::Result<String> {
     create_directories([UPPER_MOUNT, OVERLAY_MOUNT])?;
 
@@ -544,17 +493,12 @@ fn read_config() -> io::Result<ImageConfigDocument> {
     ImageConfigDocument::parse(&bytes)
 }
 
-/// Makes `root` the workload root. The initramfs root is `rootfs`, which
-/// `pivot_root(2)` refuses (`!mnt_has_parent(root_mnt)` refuses the absolute
-/// root) and which cannot be unmounted, so this is the documented handoff from
-/// `ramfs-rootfs-initramfs.rst`: overmount rootfs with the new root and chroot
-/// into it. The image share (and an ephemeral root's tmpfs upper) hangs off
-/// rootfs and becomes unreachable at the same time.
+/// Overmount + chroot: pivot_root refuses the initramfs root.
 fn switch_root(root: &str) -> io::Result<()> {
     std::env::set_current_dir(root).map_err(|err| with_context(err, format!("entering {root}")))?;
     let source = cstring(".", "switch root")?;
     let root_slash = cstring("/", "switch root target")?;
-    // SAFETY: every pointer is either null or a valid NUL-terminated string.
+    // SAFETY: pointers are null or valid NUL-terminated strings.
     if unsafe {
         libc::mount(
             source.as_ptr(),
@@ -590,8 +534,7 @@ fn mount_fs(
     data: Option<&CStr>,
 ) -> io::Result<()> {
     let target = cstring(target, "mount point")?;
-    // SAFETY: every pointer is either null or a valid NUL-terminated string,
-    // and the kernel only reads them for the duration of the call.
+    // SAFETY: pointers are null or valid NUL-terminated strings.
     let result = unsafe {
         libc::mount(
             source.map_or(std::ptr::null(), CStr::as_ptr),
@@ -631,8 +574,7 @@ fn signal_pipe() -> io::Result<RawFd> {
 }
 
 fn install_signal_handlers() -> io::Result<()> {
-    // SAFETY: sigaction is a plain C struct; zeroing it is a valid initial
-    // state before the fields below are filled in.
+    // SAFETY: zeroed sigaction is valid before fields are set.
     let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
     action.sa_sigaction = handle_signal as *const () as libc::sighandler_t;
     action.sa_flags = libc::SA_RESTART;
@@ -654,12 +596,10 @@ extern "C" fn handle_signal(signal: libc::c_int) {
         return;
     }
     let byte = [u8::try_from(signal).unwrap_or(u8::MAX)];
-    // SAFETY: write is async-signal-safe and the pipe fd stays open for the
-    // life of the process.
+    // SAFETY: write is async-signal-safe; fd stays open for process life.
     unsafe { libc::write(fd, byte.as_ptr().cast(), 1) };
 }
 
-/// Reaps children and forwards shutdown signals until the workload exits.
 fn supervise(child: libc::pid_t, read_fd: RawFd) -> io::Result<ExitInfo> {
     let mut status = None;
     let mut buffer = [0_u8; 64];
@@ -692,8 +632,7 @@ fn supervise(child: libc::pid_t, read_fd: RawFd) -> io::Result<ExitInfo> {
             return Err(err);
         }
         if ready == 0 {
-            // The workload ignored the forwarded termination signal; SIGKILL
-            // cannot be ignored by a namespace init.
+            // SIGKILL can't be ignored by a namespace init.
             signal_workload(child, libc::SIGKILL);
             kill_at = None;
             continue;
@@ -733,8 +672,7 @@ fn signal_workload(child: libc::pid_t, signal: libc::c_int) {
         clippy::arithmetic_side_effects,
         reason = "a child pid always fits a negated pid_t"
     )]
-    // SAFETY: a negated pid signals the child's process group; failure is
-    // expected once the workload has already exited.
+    // SAFETY: negative pid = child's process group; may already be gone.
     let _sent = unsafe { libc::kill(-child, signal) };
 }
 
@@ -760,7 +698,6 @@ fn reap_children(child: libc::pid_t, status: &mut Option<ExitInfo>) -> io::Resul
     }
 }
 
-/// Data about exit codes
 struct ExitInfo {
     code: i32,
     description: String,
@@ -800,7 +737,6 @@ const fn signal_name(signal: libc::c_int) -> &'static str {
     }
 }
 
-/// Replaces this process with the workload. Only returns on failure.
 fn exec_workload(config: &ImageConfig) -> io::Result<Infallible> {
     let env = build_env(config)?;
     let command = config.args();
@@ -838,13 +774,11 @@ fn exec_workload(config: &ImageConfig) -> io::Result<Infallible> {
     let mut env_ptrs: Vec<*const libc::c_char> = env.iter().map(|entry| entry.as_ptr()).collect();
     env_ptrs.push(std::ptr::null());
 
-    // SAFETY: arguments and env are NUL-terminated arrays of NUL-terminated
-    // strings, and program is an absolute or PATH-resolved path.
+    // SAFETY: NUL-terminated args/env; program absolute or PATH-resolved.
     unsafe { libc::execve(program.as_ptr(), argument_ptrs.as_ptr(), env_ptrs.as_ptr()) };
     Err(io::Error::last_os_error())
 }
 
-/// build environment variables to pass onto microvm
 fn build_env(config: &ImageConfig) -> io::Result<Vec<String>> {
     let mut env = Vec::with_capacity(config.env().len().saturating_add(1));
     for entry in config.env() {
@@ -912,14 +846,12 @@ fn resolve_identity(spec: &str) -> io::Result<Identity> {
         .split_once(':')
         .map_or((spec, None), |(user, group)| (user, Some(group)));
     let (uid, primary_gid) = if let Ok(uid) = user.parse::<libc::uid_t>() {
-        // SAFETY: getpwuid returns a pointer to libc-owned static storage that
-        // stays valid until the next lookup.
+        // SAFETY: static storage, valid until next lookup.
         let gid = unsafe { libc::getpwuid(uid).as_ref() }.map_or(0, |entry| entry.pw_gid);
         (uid, gid)
     } else {
         let name = c_name("user", user)?;
-        // SAFETY: the name is NUL-terminated; the returned entry is valid until
-        // the next lookup.
+        // SAFETY: NUL-terminated name; entry valid until next lookup.
         let entry = unsafe { libc::getpwnam(name.as_ptr()).as_ref() }
             .ok_or_else(|| not_found(format!("user {user:?} is not in /etc/passwd")))?;
         (entry.pw_uid, entry.pw_gid)
@@ -930,8 +862,7 @@ fn resolve_identity(spec: &str) -> io::Result<Identity> {
                 gid
             } else {
                 let name = c_name("group", group)?;
-                // SAFETY: the name is NUL-terminated; the returned entry is
-                // valid until the next lookup.
+                // SAFETY: NUL-terminated name; entry valid until next lookup.
                 let entry = unsafe { libc::getgrnam(name.as_ptr()).as_ref() }
                     .ok_or_else(|| not_found(format!("group {group:?} is not in /etc/group")))?;
                 entry.gr_gid

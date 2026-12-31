@@ -36,8 +36,7 @@ pub trait StorageDriver: Send + Sync {
     /// Resolves a URI to a local block device or file path for use in a VM disk config.
     async fn resolve(&self, uri: &Url) -> Result<PathBuf>;
 
-    /// Releases resources associated with an attempted URI resolution.
-    /// Must succeed as a no-op if the failed attempt left no attachment.
+    /// No-op if the attempt acquired nothing.
     async fn release(&self, uri: &Url) -> Result<()>;
 }
 
@@ -47,7 +46,6 @@ pub trait StorageDriver: Send + Sync {
 /// Disk paths that are not URIs or whose scheme has no registered backend are left unchanged.
 pub struct StorageDriverTransformer {
     backends: Vec<Box<dyn StorageDriver>>,
-    /// Acquisition attempts are separate from untouched desired disk URIs.
     attempts: std::sync::Mutex<std::collections::HashMap<String, Vec<Url>>>,
 }
 
@@ -71,8 +69,6 @@ impl StorageDriverTransformer {
             .map(std::convert::AsRef::as_ref)
     }
 
-    /// Releases only recorded acquisition attempts, in reverse order. Failed
-    /// releases remain recorded for retry; untouched desired disks are excluded.
     pub async fn release_config(&self, vmid: &str) -> Result<()> {
         loop {
             let uri = self
@@ -142,8 +138,7 @@ impl ConfigTransform for StorageDriverTransformer {
 
             disk.id = Some(new_disk_id);
 
-            // Record before resolve: a failed attempt may have acquired some
-            // resources. Backends must reconcile absence as successful cleanup.
+            // Record before resolve so failed attempts stay retryable.
             self.attempts
                 .lock()
                 .map_err(|_| stable_eyre::eyre::eyre!("storage attempt registry poisoned"))?

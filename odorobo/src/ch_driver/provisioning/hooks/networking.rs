@@ -16,11 +16,6 @@ use crate::networking::{
 
 use super::ProvisioningHook;
 
-/// Provisioning hook that releases network resources before a VM stops.
-///
-/// TAP attachment happens in the VM actor: Cloud Hypervisor creates the TAP
-/// while booting and the agent asks the network actor to configure it right
-/// after boot, before the guest can transmit.
 pub struct NetworkProvisioningHook;
 
 async fn network_agent() -> Result<ActorRef<NetworkAgentActor>> {
@@ -45,7 +40,7 @@ fn tap_names(info: &VmInfo) -> Vec<String> {
 
 #[async_trait]
 impl ProvisioningHook for NetworkProvisioningHook {
-    // Only Odorobo-managed `net://` network IDs participate in NIC detach
+    // Only net:// NICs are ours to detach.
     // handling here. Other network devices are left alone.
     async fn before_stop(&self, vmid: &str, config: &VmInfo) -> Result<()> {
         let vmid = Ulid::from_string(vmid)
@@ -61,8 +56,7 @@ impl ProvisioningHook for NetworkProvisioningHook {
         let network_actor = match network_agent().await {
             Ok(actor) => actor,
             Err(err) if taps.is_empty() => {
-                // A stop must not hang on a network actor that is not there;
-                // there is nothing to detach and no ports left to unpublish.
+                // No actor + nothing attached: don't hang the stop.
                 warn!(%vmid, ?err, "no network actor during stop; skipping port unpublish");
                 return Ok(());
             }
