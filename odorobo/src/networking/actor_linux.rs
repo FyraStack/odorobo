@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    net::Ipv4Addr,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -10,6 +10,7 @@ use crate::messages::network::{
     EnsureNetwork, EnsureNetworkReply, RemoveNetwork, RemoveNetworkReply,
 };
 use crate::network::{DhcpPool, Network, NetworkProvider};
+use crate::networking::fabric::Fabric;
 use crate::networking::messages::{
     AttachNic, AttachedNic, DetachNic, LookupNetwork, LookupNetworkReply, NetworkStatus,
     NetworkSummary, PublishPorts, Status, UnpublishPorts,
@@ -17,6 +18,7 @@ use crate::networking::messages::{
 use crate::ports::{PortMapping, lease_ip};
 use futures_util::{StreamExt, TryStreamExt};
 
+use ipnet::Ipv4Net;
 use kameo::{message::Context, prelude::*};
 use nftables::{
     batch::Batch as NftBatch,
@@ -26,9 +28,17 @@ use nftables::{
     stmt::{Counter, Match as NftMatch, NAT, NATFamily, Operator, Statement},
     types::{NfChainPolicy, NfChainType, NfFamily, NfHook},
 };
-use rtnetlink::packet_route::{link::LinkMessage, route::RouteScope};
+use rtnetlink::packet_route::{
+    address::AddressAttribute,
+    link::{
+        AfSpecInet6, AfSpecUnspec, In6AddrGenMode, InfoData, InfoVrf, LinkAttribute, LinkInfo,
+        LinkMessage,
+    },
+    route::{RouteMessage, RouteScope, RouteType},
+};
 use rtnetlink::{
-    Error as NetlinkError, Handle, LinkBridge, LinkUnspec, LinkVrf, RouteMessageBuilder,
+    Error as NetlinkError, Handle, LinkBridge, LinkBridgePort, LinkMessageBuilder, LinkUnspec,
+    LinkVrf, LinkVxlan, RouteMessageBuilder,
 };
 use stable_eyre::Report;
 use stable_eyre::eyre::{Context as EyreContext, eyre};
@@ -43,6 +53,13 @@ const NFT_GUEST_NAT_CHAIN: &str = "guest_nat";
 const DNAT_PRIORITY: i32 = -100;
 const ANTISPOOF_PRIORITY: i32 = -150;
 const GUEST_NAT_PRIORITY: i32 = 100;
+const VXLAN_PORT: u16 = 4789;
+/// Tenant routing tables sit above the 24-bit VNI range.
+const VRF_TABLE_BASE: u32 = 0x0100_0000;
+/// Metric of a VRF's unreachable default, high enough for any learned default to win.
+const VRF_UNREACHABLE_METRIC: u32 = 4_278_198_272;
+/// How often the agent re-applies its FRR configuration, which FRR loses when it restarts.
+const FABRIC_RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
 const LEASE_TIMEOUT: Duration = Duration::from_secs(15);
 const LEASE_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -129,12 +146,22 @@ struct Member {
     address: Option<Ipv4Addr>,
 }
 
+/// The bridge and VXLAN devices that carry a routed network across the EVPN fabric.
+struct L3Vni {
+    bridge: String,
+    bridge_index: u32,
+    vxlan: String,
+    vxlan_index: u32,
+}
+
 struct RoutedState {
     vrf: String,
     vrf_index: u32,
+    vni: u32,
     table_id: u32,
     gateway: Ipv4Addr,
     mtu: u16,
+    l3vni: Option<L3Vni>,
     members: Vec<Member>,
 }
 
@@ -261,23 +288,185 @@ async fn lookup_link(handle: &Handle, link_name: &str) -> Result<Option<LinkMess
     }
 }
 
-async fn ensure_bridge(handle: &Handle, name: &str) -> Result<u32, Report> {
-    if let Some(link) = lookup_link(handle, name).await? {
-        return Ok(link.header.index);
+/// Returns the index of link `name`, creating it from `link` when it is missing.
+/// The one local IPv4 address inside `underlay`, which becomes this node's VTEP.
+async fn underlay_address(handle: &Handle, underlay: Ipv4Net) -> Result<Ipv4Addr, Report> {
+    let mut messages = handle.address().get().execute();
+    let mut found = Vec::new();
+    while let Some(message) = messages
+        .try_next()
+        .await
+        .wrap_err("failed to list local addresses")?
+    {
+        for attribute in message.attributes {
+            if let AddressAttribute::Local(IpAddr::V4(address)) = attribute
+                && underlay.contains(&address)
+                && !found.contains(&address)
+            {
+                found.push(address);
+            }
+        }
     }
 
-    info!(bridge = name, "bridge not found, creating it");
+    match found.as_slice() {
+        [vtep] => Ok(*vtep),
+        [] => Err(eyre!(
+            "no local address is inside the EVPN underlay {underlay}"
+        )),
+        many => Err(eyre!(
+            "several local addresses are inside the EVPN underlay {underlay}: {many:?}"
+        )),
+    }
+}
+
+fn vrf_table_id(link: &LinkMessage) -> Option<u32> {
+    link.attributes.iter().find_map(|attribute| {
+        let LinkAttribute::LinkInfo(info) = attribute else {
+            return None;
+        };
+        info.iter().find_map(|info| {
+            let LinkInfo::Data(InfoData::Vrf(data)) = info else {
+                return None;
+            };
+            data.iter().find_map(|data| match data {
+                InfoVrf::TableId(table_id) => Some(*table_id),
+                _ => None,
+            })
+        })
+    })
+}
+
+async fn ensure_link(handle: &Handle, name: &str, link: LinkMessage) -> Result<u32, Report> {
+    if let Some(existing) = lookup_link(handle, name).await? {
+        return Ok(existing.header.index);
+    }
+
+    info!(link = name, "link not found, creating it");
     handle
         .link()
-        .add(LinkBridge::new(name).up().build())
+        .add(link)
         .execute()
         .await
-        .wrap_err_with(|| format!("failed to create bridge {name}"))?;
+        .wrap_err_with(|| format!("failed to create link {name}"))?;
 
-    let link = lookup_link(handle, name)
+    let created = lookup_link(handle, name)
         .await?
-        .ok_or_else(|| eyre!("bridge {name} was not found after creation"))?;
-    Ok(link.header.index)
+        .ok_or_else(|| eyre!("link {name} was not found after creation"))?;
+    Ok(created.header.index)
+}
+
+/// Without these, a lookup that misses the VRF table falls through to the main table.
+fn unreachable_defaults(table_id: u32) -> [RouteMessage; 2] {
+    [
+        RouteMessageBuilder::<Ipv4Addr>::new()
+            .table_id(table_id)
+            .kind(RouteType::Unreachable)
+            .priority(VRF_UNREACHABLE_METRIC)
+            .build(),
+        RouteMessageBuilder::<Ipv6Addr>::new()
+            .table_id(table_id)
+            .kind(RouteType::Unreachable)
+            .priority(VRF_UNREACHABLE_METRIC)
+            .build(),
+    ]
+}
+
+async fn ensure_unreachable_default(handle: &Handle, table_id: u32) -> Result<(), Report> {
+    for route in unreachable_defaults(table_id) {
+        handle
+            .route()
+            .add(route)
+            .replace()
+            .execute()
+            .await
+            .wrap_err_with(|| {
+                format!("failed to add the unreachable default to table {table_id}")
+            })?;
+    }
+    Ok(())
+}
+
+/// Router MAC of this node's L3 VNI bridges: locally administered and derived from the VTEP.
+fn router_mac(vtep: Ipv4Addr) -> Vec<u8> {
+    let [a, b, c, d] = vtep.octets();
+    vec![0x02, 0x00, a, b, c, d]
+}
+
+/// Creates or reconciles `vrfbr<vni>` in the VRF with `vrfvx<vni>` as its only port.
+async fn ensure_l3vni(
+    handle: &Handle,
+    vni: u32,
+    vrf_index: u32,
+    vtep: Ipv4Addr,
+    mtu: u16,
+) -> Result<L3Vni, Report> {
+    let bridge = format!("vrfbr{vni}");
+    let bridge_index = ensure_link(
+        handle,
+        &bridge,
+        LinkMessageBuilder::<LinkBridge>::new(&bridge).build(),
+    )
+    .await?;
+    let no_link_local =
+        LinkAttribute::AfSpecUnspec(vec![AfSpecUnspec::Inet6(vec![AfSpecInet6::AddrGenMode(
+            In6AddrGenMode::None,
+        )])]);
+    handle
+        .link()
+        .change(
+            LinkUnspec::new_with_index(bridge_index)
+                .address(router_mac(vtep))
+                .mtu(u32::from(mtu))
+                .controller(vrf_index)
+                .append_extra_attribute(no_link_local)
+                .up()
+                .build(),
+        )
+        .execute()
+        .await
+        .wrap_err_with(|| format!("failed to configure bridge {bridge}"))?;
+
+    let vxlan = format!("vrfvx{vni}");
+    let vxlan_index = ensure_link(
+        handle,
+        &vxlan,
+        LinkVxlan::new(&vxlan, vni)
+            .local(vtep)
+            .port(VXLAN_PORT)
+            .learning(false)
+            .build(),
+    )
+    .await?;
+    // Separate messages: the VXLAN changelink rejects IFLA_MTU.
+    let vxlan_settings = [
+        LinkMessageBuilder::<LinkVxlan>::new(&vxlan)
+            .local(vtep)
+            .build(),
+        LinkUnspec::new_with_index(vxlan_index)
+            .mtu(u32::from(mtu))
+            .controller(bridge_index)
+            .up()
+            .build(),
+        LinkBridgePort::new(vxlan_index)
+            .learning(false)
+            .neigh_suppress(true)
+            .build(),
+    ];
+    for settings in vxlan_settings {
+        handle
+            .link()
+            .change(settings)
+            .execute()
+            .await
+            .wrap_err_with(|| format!("failed to configure vxlan {vxlan}"))?;
+    }
+
+    Ok(L3Vni {
+        bridge,
+        bridge_index,
+        vxlan,
+        vxlan_index,
+    })
 }
 
 async fn ensure_address(
@@ -299,9 +488,8 @@ async fn ensure_address(
         }
 
         let already_present = address_msg.attributes.iter().any(|attr| match attr {
-            rtnetlink::packet_route::address::AddressAttribute::Address(ip)
-            | rtnetlink::packet_route::address::AddressAttribute::Local(ip) => {
-                matches!(ip, std::net::IpAddr::V4(existing_ip) if *existing_ip == address)
+            AddressAttribute::Address(ip) | AddressAttribute::Local(ip) => {
+                matches!(ip, IpAddr::V4(existing_ip) if *existing_ip == address)
             }
             _ => false,
         });
@@ -353,7 +541,13 @@ pub struct NetworkAgentActor {
     port_tasks: HashMap<Ulid, tokio::task::JoinHandle<()>>,
     netlink_thread: tokio::task::JoinHandle<()>,
     netlink_handle: Handle,
+    /// Set when the node is part of an EVPN fabric.
+    fabric: Option<Fabric>,
+    fabric_reconciler: Option<tokio::task::JoinHandle<()>>,
 }
+
+/// Re-applies this node's FRR configuration.
+struct ReconcileFabric;
 
 impl Actor for NetworkAgentActor {
     type Args = (NetworkConfig, PathBuf);
@@ -362,6 +556,17 @@ impl Actor for NetworkAgentActor {
         let (config, runtime_root) = args;
         let (connection, handle, _) = rtnetlink::new_connection()?;
         let netlink_thread = tokio::spawn(connection);
+
+        let fabric = match &config.evpn {
+            Some(evpn) => {
+                let vtep = underlay_address(&handle, evpn.underlay).await?;
+                let fabric = Fabric::new(vtep, evpn.underlay, evpn.asn);
+                fabric.ensure_bgp().await?;
+                info!(%vtep, underlay = %evpn.underlay, asn = evpn.asn, "joined the EVPN fabric");
+                Some(fabric)
+            }
+            None => None,
+        };
 
         let legacy = legacy_network(&config);
         info!(
@@ -379,6 +584,10 @@ impl Actor for NetworkAgentActor {
             port_tasks: HashMap::new(),
             netlink_thread,
             netlink_handle: handle,
+            fabric_reconciler: fabric
+                .is_some()
+                .then(|| spawn_fabric_reconciler(&actor_ref)),
+            fabric,
         };
 
         actor
@@ -425,6 +634,10 @@ impl Actor for NetworkAgentActor {
         }
 
         for (_, task) in self.port_tasks.drain() {
+            task.abort();
+            _ = task.await;
+        }
+        if let Some(task) = self.fabric_reconciler.take() {
             task.abort();
             _ = task.await;
         }
@@ -498,7 +711,9 @@ impl NetworkAgentActor {
         for member in &state.members {
             Self::detach_tap(&self.netlink_handle, &member.tap_name).await?;
         }
-        Self::delete_vrf(&self.netlink_handle, &state).await?;
+        if let Err(err) = self.delete_routed(&state).await {
+            warn!(network_id = %network.id, vrf = %state.vrf, ?err, "old vrf not fully removed; realizing the new vni anyway");
+        }
 
         let realized = Realized::Routed(self.realize_routed(network).await?);
         self.networks.insert(
@@ -537,14 +752,56 @@ impl NetworkAgentActor {
         Ok(())
     }
 
-    async fn delete_vrf(handle: &Handle, state: &RoutedState) -> Result<(), Report> {
-        handle
-            .link()
-            .del(state.vrf_index)
-            .execute()
-            .await
-            .wrap_err_with(|| format!("failed to delete vrf device {}", state.vrf))?;
-        Ok(())
+    /// Withdraws the network from FRR and deletes its devices; taps are released, not deleted.
+    async fn delete_routed(&self, state: &RoutedState) -> Result<(), Report> {
+        let handle = &self.netlink_handle;
+        let mut first_error = match &self.fabric {
+            Some(fabric) => fabric.withdraw_network(&state.vrf, state.vni).await.err(),
+            None => None,
+        };
+        if let Some(err) = &first_error {
+            error!(vrf = %state.vrf, ?err, "failed to remove the network from FRR");
+        }
+
+        let l3vni_links = state.l3vni.iter().flat_map(|l3vni| {
+            [
+                (l3vni.vxlan_index, &l3vni.vxlan),
+                (l3vni.bridge_index, &l3vni.bridge),
+            ]
+        });
+        for (index, name) in l3vni_links.chain([(state.vrf_index, &state.vrf)]) {
+            match handle.link().del(index).execute().await {
+                Err(NetlinkError::NetlinkError(err)) if err.raw_code() == -libc::ENODEV => {}
+                Err(err) => {
+                    error!(link = %name, %err, "failed to delete link");
+                    first_error.get_or_insert_with(|| eyre!("failed to delete link {name}: {err}"));
+                }
+                Ok(()) => {}
+            }
+        }
+        // The defaults sit on lo, so deleting the VRF leaves them in its table.
+        for route in unreachable_defaults(state.table_id) {
+            match handle.route().del(route).execute().await {
+                Err(NetlinkError::NetlinkError(err)) if err.raw_code() == -libc::ESRCH => {}
+                Err(err) => {
+                    error!(table = state.table_id, %err, "failed to delete the unreachable default");
+                    first_error.get_or_insert_with(|| {
+                        eyre!(
+                            "failed to delete the unreachable default from table {}: {err}",
+                            state.table_id
+                        )
+                    });
+                }
+                Ok(()) => {}
+            }
+        }
+        if let Some(fabric) = &self.fabric
+            && let Err(err) = fabric.forget_vrf(&state.vrf).await
+        {
+            error!(vrf = %state.vrf, ?err, "failed to remove the VRF from FRR");
+            first_error.get_or_insert(err);
+        }
+        first_error.map_or(Ok(()), Err)
     }
 
     /// Re-attaches recorded members, skipping taps that no longer exist.
@@ -581,40 +838,57 @@ impl NetworkAgentActor {
         let vni = network
             .vni()
             .ok_or_else(|| eyre!("routed network {:?} requires a vni", network.id))?;
+        let table_id = VRF_TABLE_BASE.saturating_add(vni);
         let vrf = format!("vrf{vni}");
+        if let Some(link) = lookup_link(&self.netlink_handle, &vrf).await?
+            && vrf_table_id(&link) != Some(table_id)
+        {
+            return Err(eyre!(
+                "vrf device {vrf} does not use routing table {table_id}; remove it before retrying"
+            ));
+        }
+        let vrf_index = ensure_link(
+            &self.netlink_handle,
+            &vrf,
+            LinkVrf::new(&vrf, table_id).up().build(),
+        )
+        .await?;
+        ensure_unreachable_default(&self.netlink_handle, table_id).await?;
 
-        let vrf_index = if let Some(link) = lookup_link(&self.netlink_handle, &vrf).await? {
-            link.header.index
-        } else {
-            info!(vrf = %vrf, table = vni, "creating vrf device for routed network");
-            self.netlink_handle
-                .link()
-                .add(LinkVrf::new(&vrf, vni).up().build())
-                .execute()
-                .await
-                .wrap_err_with(|| format!("failed to create vrf device {vrf}"))?;
-
-            lookup_link(&self.netlink_handle, &vrf)
-                .await?
-                .ok_or_else(|| eyre!("vrf device {vrf} was not found after creation"))?
-                .header
-                .index
+        let l3vni = match &self.fabric {
+            Some(fabric) => {
+                let l3vni = ensure_l3vni(
+                    &self.netlink_handle,
+                    vni,
+                    vrf_index,
+                    fabric.vtep,
+                    network.mtu(),
+                )
+                .await?;
+                fabric.ensure_network(&vrf, vni).await?;
+                Some(l3vni)
+            }
+            None => None,
         };
 
         let state = RoutedState {
             vrf,
             vrf_index,
-            table_id: vni,
+            vni,
+            table_id,
             gateway: network.gateway(),
             mtu: network.mtu(),
+            l3vni,
             members: Vec::new(),
         };
 
         info!(
             network_id = %network.id,
             vrf = %state.vrf,
-            table = vni,
+            vni,
+            table = table_id,
             gateway = %state.gateway,
+            vxlan = ?state.l3vni.as_ref().map(|l3vni| &l3vni.vxlan),
             "routed network realized"
         );
         Ok(state)
@@ -645,7 +919,12 @@ impl NetworkAgentActor {
             .bridge
             .clone()
             .ok_or_else(|| eyre!("bridged network {:?} requires a bridge", network.id))?;
-        let bridge_index = ensure_bridge(&self.netlink_handle, &bridge).await?;
+        let bridge_index = ensure_link(
+            &self.netlink_handle,
+            &bridge,
+            LinkBridge::new(&bridge).up().build(),
+        )
+        .await?;
         ensure_address(
             &self.netlink_handle,
             bridge_index,
@@ -685,6 +964,10 @@ impl NetworkAgentActor {
         if !entry.members().is_empty() {
             return Err(eyre!("network {id} still has attached NICs"));
         }
+        // Keep the entry until cleanup succeeds so a failed removal can be retried.
+        if let Realized::Routed(state) = &entry.realized {
+            self.delete_routed(state).await?;
+        }
 
         let Some(entry) = self.networks.remove(id) else {
             return Err(eyre!("unknown network {id}"));
@@ -698,7 +981,6 @@ impl NetworkAgentActor {
                 info!(network_id = %id, bridge = %state.bridge, "removed bridged network");
             }
             Realized::Routed(state) => {
-                Self::delete_vrf(&self.netlink_handle, &state).await?;
                 info!(network_id = %id, vrf = %state.vrf, "removed routed network");
             }
         }
@@ -1473,6 +1755,41 @@ impl Message<UnpublishPorts> for NetworkAgentActor {
     }
 }
 
+fn spawn_fabric_reconciler(actor_ref: &ActorRef<NetworkAgentActor>) -> tokio::task::JoinHandle<()> {
+    let actor_ref = actor_ref.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(FABRIC_RECONCILE_INTERVAL);
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            if actor_ref.tell(ReconcileFabric).send().await.is_err() {
+                return;
+            }
+        }
+    })
+}
+
+impl Message<ReconcileFabric> for NetworkAgentActor {
+    type Reply = ();
+
+    async fn handle(&mut self, _msg: ReconcileFabric, _ctx: &mut Context<Self, Self::Reply>) {
+        let Some(fabric) = &self.fabric else {
+            return;
+        };
+        let routed: Vec<(&str, u32)> = self
+            .networks
+            .values()
+            .filter_map(|entry| match &entry.realized {
+                Realized::Routed(state) => Some((state.vrf.as_str(), state.vni)),
+                Realized::Bridged(_) => None,
+            })
+            .collect();
+        if let Err(err) = fabric.reconcile(&routed).await {
+            warn!(?err, "failed to reconcile the FRR configuration");
+        }
+    }
+}
+
 impl Message<Status> for NetworkAgentActor {
     type Reply = NetworkStatus;
 
@@ -1502,6 +1819,111 @@ impl Message<Status> for NetworkAgentActor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::network::{NetworkState, VNI_RANGE};
+    use rtnetlink::packet_route::route::RouteAttribute;
+    use std::net::Ipv6Addr;
+
+    async fn routes_in_table(handle: &Handle, table_id: u32) -> Result<Vec<RouteMessage>, Report> {
+        let mut routes = Vec::new();
+        for query in [
+            RouteMessageBuilder::<Ipv4Addr>::new().build(),
+            RouteMessageBuilder::<Ipv6Addr>::new().build(),
+        ] {
+            let mut stream = handle.route().get(query).execute();
+            while let Some(route) = stream.try_next().await? {
+                let table = route
+                    .attributes
+                    .iter()
+                    .find_map(|attribute| match attribute {
+                        RouteAttribute::Table(table) => Some(*table),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| u32::from(route.header.table));
+                if table == table_id {
+                    routes.push(route);
+                }
+            }
+        }
+        Ok(routes)
+    }
+
+    #[tokio::test]
+    #[ignore = "requires root and an isolated network namespace"]
+    async fn routed_vnis_do_not_reuse_host_tables() -> Result<(), Report> {
+        let (connection, handle, _) = rtnetlink::new_connection()?;
+        let actor = NetworkAgentActor {
+            config: NetworkConfig::default(),
+            runtime_root: PathBuf::new(),
+            networks: HashMap::new(),
+            port_tasks: HashMap::new(),
+            netlink_thread: tokio::spawn(connection),
+            netlink_handle: handle,
+            fabric_reconciler: None,
+            fabric: None,
+        };
+        let handle = &actor.netlink_handle;
+        let mut network = Network {
+            id: "table-test".to_owned(),
+            subnet: "10.40.10.0/24".parse()?,
+            gateway: None,
+            provider: NetworkProvider::Routed,
+            state: Some(NetworkState { vni: 52 }),
+            mtu: None,
+            bridge: None,
+            dhcp: None,
+            upstream: None,
+        };
+
+        ensure_unreachable_default(handle, 52).await?;
+        let host_routes = routes_in_table(handle, 52).await?;
+        assert_eq!(host_routes.len(), 2);
+        let host_vrf = ensure_link(handle, "vrf52", LinkVrf::new("vrf52", 52).up().build()).await?;
+        assert!(actor.realize_routed(&network).await.is_err());
+        let host_link = lookup_link(handle, "vrf52")
+            .await?
+            .ok_or_else(|| eyre!("host VRF disappeared"))?;
+        assert_eq!(vrf_table_id(&host_link), Some(52));
+        handle.link().del(host_vrf).execute().await?;
+
+        for vni in [52, 252, *VNI_RANGE.end()] {
+            network.state = Some(NetworkState { vni });
+            let mut state = actor.realize_routed(&network).await?;
+            let link = lookup_link(handle, &state.vrf)
+                .await?
+                .ok_or_else(|| eyre!("tenant VRF disappeared"))?;
+            assert_eq!(
+                vrf_table_id(&link),
+                Some(VRF_TABLE_BASE.saturating_add(vni))
+            );
+            assert_ne!(state.table_id, vni);
+            assert_eq!(
+                actor.realize_routed(&network).await?.vrf_index,
+                state.vrf_index
+            );
+
+            state.l3vni = Some(
+                ensure_l3vni(
+                    handle,
+                    vni,
+                    state.vrf_index,
+                    "192.0.2.1".parse()?,
+                    state.mtu,
+                )
+                .await?,
+            );
+            actor.delete_routed(&state).await?;
+            assert!(lookup_link(handle, &state.vrf).await?.is_none());
+            assert_eq!(
+                routes_in_table(handle, state.table_id).await?,
+                Vec::<RouteMessage>::new()
+            );
+            assert_eq!(routes_in_table(handle, 52).await?, host_routes);
+        }
+
+        actor.netlink_thread.abort();
+        _ = actor.netlink_thread.await;
+        Ok(())
+    }
 
     #[test]
     fn legacy_network_maps_hostonly_nat_config() {
@@ -1520,6 +1942,7 @@ mod tests {
                 gateway: "10.10.100.1".parse().unwrap(),
                 upstream_iface: "enp4s0".to_owned(),
             },
+            evpn: None,
         };
 
         let network = legacy_network(&config);
@@ -1542,6 +1965,7 @@ mod tests {
                 subnet: "10.20.0.0/24".parse().unwrap(),
                 gateway: "10.20.0.1".parse().unwrap(),
             },
+            evpn: None,
         };
 
         let network = legacy_network(&config);
